@@ -125,7 +125,7 @@ Phase 6：斷網最舊優先補傳排空狀態機與整機聯調 (T-06-01 ~ T-06
     2. 提供預設配置生成函式巨集或宣告：`void sys_config_load_defaults(sys_config_t *cfg);`。
   - **驗收標準**：`sizeof(sys_config_t)` 固定且校驗碼位於結構體尾部。
 
-- [ ] **T-00-04：硬體安全腳位宏全面更新 (`board_config.h`)**
+- [X] **T-00-04：硬體安全腳位宏全面更新 (`board_config.h`)**
   - **依賴項目**：`T-00-01`
   - **目標檔案**：修改 `components/board_config/include/board_config.h`（$\le 100$ 行）
   - **具體做法**：
