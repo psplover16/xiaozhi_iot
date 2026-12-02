@@ -63,7 +63,7 @@ Phase 6：斷網最舊優先補傳排空狀態機與整機聯調 (T-06-01 ~ T-06
   - **邊界處理**：感測器讀取無效時填入預設非法標記值：無效溫度 `((int16_t)0x7FFF)`、無效濕度 `((uint16_t)0xFFFF)`、無效 VOC/NOx `((uint16_t)0xFFFF)`。
   - **驗收標準**：`idf.py build` 編譯通過，`sizeof(sensor_record_t)` 精確等於 32 Bytes。
 
-- [ ] **T-00-02：定義執行緒安全感測器即時快取結構體 (`sensor_live_cache_t`)**
+- [X] **T-00-02：定義執行緒安全感測器即時快取結構體 (`sensor_live_cache_t`)**
   - **依賴項目**：`T-00-01`
   - **目標檔案**：修改 `components/board_config/include/system_types.h`（第 2 部分）
   - **函式與資料簽章**：

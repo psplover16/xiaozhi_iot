@@ -2,6 +2,8 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,6 +69,28 @@ static_assert(sizeof(sensor_record_t) == 32, "sensor_record_t must be exactly 32
 #else
 _Static_assert(sizeof(sensor_record_t) == 32, "sensor_record_t must be exactly 32 bytes");
 #endif
+
+#define SENSOR_CACHE_MUTEX_TIMEOUT_MS 50U
+
+typedef struct {
+    float    current_temp;         // 當前溫度 (°C)
+    float    current_humi;         // 當前濕度 (% RH)
+    uint32_t current_lux;          // 當前光照 (lux)
+    uint16_t current_voc;          // 當前 VOC 指標 (0~500)
+    uint16_t current_nox;          // 當前 NOx 指標 (0~500)
+    uint16_t window_peak_voc;      // 本歸檔週期內最高 VOC
+    uint16_t window_peak_nox;      // 本歸檔週期內最高 NOx
+    uint32_t last_update_sht41;    // SHT41 最後更新時間戳
+    uint32_t last_update_sgp41;    // SGP41 最後更新時間戳
+    uint32_t last_update_gy30;     // GY-30 最後更新時間戳
+    uint16_t sensor_status_mask;   // 感測器在線遮罩
+    SemaphoreHandle_t cache_mutex; // 讀寫保護互斥鎖
+} sensor_live_cache_t;
+
+/**
+ * @brief Thread-safe snapshot copy of live sensor cache (50ms mutex timeout; keeps previous dst on timeout).
+ */
+void sensor_cache_copy_snapshot(const sensor_live_cache_t *src, sensor_live_cache_t *dst);
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
