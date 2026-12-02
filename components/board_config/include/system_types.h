@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -92,18 +93,65 @@ typedef struct {
  */
 void sensor_cache_copy_snapshot(const sensor_live_cache_t *src, sensor_live_cache_t *dst);
 
+#define SYS_CONFIG_DEFAULT_NTP              "time.stdtime.gov.tw"
+#define SYS_CONFIG_DEFAULT_TZ               ((int8_t)8)
+#define SYS_CONFIG_DEFAULT_SHT41_SEC        10U
+#define SYS_CONFIG_DEFAULT_SGP41_SEC        1U
+#define SYS_CONFIG_DEFAULT_GY30_SEC         30U
+#define SYS_CONFIG_DEFAULT_LOG_SEC          60U
+#define SYS_CONFIG_DEFAULT_EEPROM_WARN_PCT  90U
+#define SYS_CONFIG_DEFAULT_VOLUME           70U
+#define SYS_CONFIG_DEFAULT_REC_MAX_MIN      10U
+
+typedef enum {
+    SD_SYNC_ACTION_DELETE = 0, // 策略 A：同步後刪除
+    SD_SYNC_ACTION_KEEP   = 1  // 策略 B：同步後保留備份 (預設)
+} sd_sync_action_t;
+
 typedef struct __attribute__((packed)) {
-    uint32_t magic;
-    char     wifi_ssid[32];
-    char     wifi_pass[64];
-    char     server_url[128];
-    uint16_t sample_interval_sec;
-    uint8_t  psram_window_hours;
-    uint8_t  eeprom_warn_pct;
-    uint16_t sd_warn_free_mb;
-    uint16_t record_count;
-    uint32_t crc32;
-} sys_config_t; // 固定 240 Bytes
+    uint32_t magic;                  // 0x585A494F ("XZIO")
+    char     wifi_ssid[32];          // Wi-Fi SSID
+    char     wifi_pass[64];          // Wi-Fi 密碼
+    char     server_url[128];        // 小智伺服器 URL
+    char     ntp_server[64];         // NTP 伺服器 (預設 "time.stdtime.gov.tw")
+    int8_t   timezone_offset;        // 時區 (預設 +8)
+    uint16_t sht41_interval_sec;     // SHT41 週期 (預設 10s)
+    uint16_t sgp41_interval_sec;     // SGP41 週期 (預設 1s)
+    uint16_t gy30_interval_sec;      // GY-30 週期 (預設 30s)
+    uint16_t log_interval_sec;       // 日誌歸檔週期 (預設 60s)
+    uint8_t  eeprom_warn_pct;        // EEPROM 滿載門檻 (預設 90)
+    uint8_t  sd_sync_action;         // SD 留存策略 (預設 SD_SYNC_ACTION_KEEP)
+    uint8_t  system_volume;          // 音量 (0~100%, 預設 70%)
+    uint16_t record_max_minutes;     // 錄音單次上限 (預設 10 分鐘)
+    uint8_t  auto_dimming_en;        // 自動調光開關 (預設 1)
+    uint8_t  cloud_enabled;          // 雲端連線開關 (預設 1)
+    union {
+        uint8_t reserved[14];        // 保留對齊
+        struct __attribute__((packed)) {
+            uint16_t sample_interval_sec; // 相容舊版欄位（將於 Phase 2/5 移除）
+            uint8_t  psram_window_hours;  // 相容舊版欄位（將於 Phase 2/5 移除）
+            uint16_t sd_warn_free_mb;     // 相容舊版欄位（將於 Phase 2/5 移除）
+            uint16_t record_count;        // 相容舊版欄位（將於 Phase 2/5 移除）
+            uint8_t  reserved_tail[7];
+        };
+    };
+    uint32_t crc32;                  // 配置校驗碼
+} sys_config_t; // 固定 326 Bytes
+
+#ifdef __cplusplus
+static_assert(sizeof(sys_config_t) == 326, "sys_config_t must be exactly 326 bytes");
+static_assert(offsetof(sys_config_t, crc32) == sizeof(sys_config_t) - sizeof(uint32_t),
+              "crc32 must be at tail of sys_config_t");
+#else
+_Static_assert(sizeof(sys_config_t) == 326, "sys_config_t must be exactly 326 bytes");
+_Static_assert(offsetof(sys_config_t, crc32) == sizeof(sys_config_t) - sizeof(uint32_t),
+               "crc32 must be at tail of sys_config_t");
+#endif
+
+/**
+ * @brief Populate sys_config_t with factory defaults and compute trailing IEEE 802.3 CRC32.
+ */
+void sys_config_load_defaults(sys_config_t *cfg);
 
 typedef struct {
     float temp_avg, temp_min, temp_max;
