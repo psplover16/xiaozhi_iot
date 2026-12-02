@@ -37,7 +37,7 @@ Phase 6：斷網最舊優先補傳排空狀態機與整機聯調 (T-06-01 ~ T-06
 
 ## Phase 0：核心資料結構、系統配置與硬體抽象層標準化
 
-- [ ] **T-00-01：定義 32-Byte 頁對齊二進位日誌結構體 (`sensor_record_t`)**
+- [X] **T-00-01：定義 32-Byte 頁對齊二進位日誌結構體 (`sensor_record_t`)**
   - **依賴項目**：無（全專案最優先基礎）
   - **目標檔案**：修改 `components/board_config/include/system_types.h`（第 1 部分，$\le 100$ 行）
   - **函式與資料簽章**：
