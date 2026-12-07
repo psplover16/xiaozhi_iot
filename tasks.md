@@ -208,7 +208,7 @@ Phase 6：斷網最舊優先補傳排空狀態機與整機聯調 (T-06-01 ~ T-06
     3. 等待 50ms 測量轉換，讀取 6 Bytes 返回數據並驗證 CRC8，取出原始 `sraw_voc` 與 `sraw_nox`。
   - **驗收標準**：能穩定傳入當前溫濕度並正確讀回 16-bit 原始訊號。
 
-- [ ] **T-01-04：整合 Sensirion Gas Index 演算法轉換 VOC 與 NOx 指標 (`sgp41_algo.c`)**
+- [X] **T-01-04：整合 Sensirion Gas Index 演算法轉換 VOC 與 NOx 指標 (`sgp41_algo.c`)**
   - **依賴項目**：`T-01-03`
   - **目標檔案**：新增 `components/env_sensors/sgp41_algo.c`（$\le 280$ 行）
   - **函式簽章**：

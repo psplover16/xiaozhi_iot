@@ -4,6 +4,7 @@ idf_component_register(
         "env_gy30.c"
         "sht41.c"
         "sgp41.c"
+        "sgp41_algo.c"
     INCLUDE_DIRS
         "include"
         "."
