@@ -23,9 +23,6 @@ static const char *TAG = "oled_ui";
 #define OLED_UI_TASK_CORE           1
 
 #define LUX_EMA_ALPHA               0.25f
-#define BACKLIGHT_PWM_MIN           25U
-#define BACKLIGHT_PWM_MID           200U
-#define BACKLIGHT_PWM_MAX           255U
 #define OLED_CONTRAST_MIN           0x10U
 #define OLED_CONTRAST_MAX           0xFFU
 
@@ -43,7 +40,6 @@ typedef struct {
     uint32_t        raw_lux;
     float           ema_lux;
     uint8_t         last_contrast;
-    uint8_t         last_pwm;
 } oled_ui_state_t;
 
 static SemaphoreHandle_t s_ui_mutex       = NULL;
@@ -72,22 +68,6 @@ static char trend_symbol(int8_t trend)
         return 'v';
     }
     return '=';
-}
-
-static uint8_t compute_pwm_from_ema_lux(float ema_lux)
-{
-    if (ema_lux <= 10.0f) {
-        return BACKLIGHT_PWM_MIN;
-    }
-    if (ema_lux >= 1000.0f) {
-        return BACKLIGHT_PWM_MAX;
-    }
-    if (ema_lux <= 500.0f) {
-        float ratio = (ema_lux - 10.0f) / 490.0f;
-        return (uint8_t)(BACKLIGHT_PWM_MIN + (ratio * (float)(BACKLIGHT_PWM_MID - BACKLIGHT_PWM_MIN)));
-    }
-    float ratio = (ema_lux - 500.0f) / 500.0f;
-    return (uint8_t)(BACKLIGHT_PWM_MID + (ratio * (float)(BACKLIGHT_PWM_MAX - BACKLIGHT_PWM_MID)));
 }
 
 static uint8_t compute_contrast_from_ema_lux(float ema_lux)
@@ -239,25 +219,17 @@ static void task_oled_ui(void *arg)
 
     while (1) {
         bool need_flush = false;
-        bool update_pwm = false;
         bool update_contrast = false;
-        uint8_t next_pwm = 0;
         uint8_t next_contrast = 0;
 
         if (xSemaphoreTake(s_ui_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-            /* 1. EMA 環境光平滑濾波與背光/對比度計算 */
+            /* 1. EMA 環境光平滑濾波與對比度計算 */
             if (!s_ui.ema_initialized) {
                 s_ui.ema_lux = (float)s_ui.raw_lux;
                 s_ui.ema_initialized = true;
             } else {
                 s_ui.ema_lux = (LUX_EMA_ALPHA * (float)s_ui.raw_lux) +
                                ((1.0f - LUX_EMA_ALPHA) * s_ui.ema_lux);
-            }
-
-            next_pwm = compute_pwm_from_ema_lux(s_ui.ema_lux);
-            if (next_pwm != s_ui.last_pwm) {
-                s_ui.last_pwm = next_pwm;
-                update_pwm = true;
             }
 
             next_contrast = compute_contrast_from_ema_lux(s_ui.ema_lux);
@@ -280,11 +252,7 @@ static void task_oled_ui(void *arg)
             xSemaphoreGive(s_ui_mutex);
         }
 
-        /* 3. 在 Mutex 之外執行硬體 PWM 與 I2C 刷新 */
-        if (update_pwm) {
-            (void)board_set_backlight(next_pwm);
-        }
-
+        /* 3. 在 Mutex 之外執行 I2C 刷新 */
         if (oled_ssd1306_is_online()) {
             if (update_contrast) {
                 (void)oled_ssd1306_set_contrast(next_contrast);
@@ -320,13 +288,10 @@ esp_err_t oled_ui_init(void)
         s_ui.ema_lux = 100.0f;
         s_ui.ema_initialized = true;
         s_ui.last_contrast = 0x8F;
-        s_ui.last_pwm = compute_pwm_from_ema_lux(100.0f);
 
         oled_ui_compose_locked();
         xSemaphoreGive(s_ui_mutex);
     }
-
-    (void)board_set_backlight(s_ui.last_pwm);
 
     if (oled_ssd1306_is_online()) {
         (void)oled_ssd1306_flush();

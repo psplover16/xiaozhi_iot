@@ -2,7 +2,7 @@
  * @file test_board_bsp.c
  * @brief Unity Unit Tests for Board Support Package (Phase 0)
  *
- * Verifies I2C bus probing, boundary parameter checking, LEDC PWM backlight control,
+ * Verifies I2C bus probing, boundary parameter checking,
  * GPIO button reading, hardware mutex synchronization, and standard CRC16/32 algorithms.
  */
 
@@ -54,18 +54,6 @@ TEST_CASE("BSP: I2C thread-safe write/read boundary checks", "[board_bsp][i2c]")
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, board_i2c_read(I2C_ADDR_OLED, NULL, 1));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, board_i2c_write(I2C_ADDR_OLED, &dummy, 0));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, board_i2c_read(I2C_ADDR_OLED, &dummy, 0));
-}
-
-TEST_CASE("BSP: Backlight LEDC PWM duty range safety", "[board_bsp][ledc]")
-{
-    TEST_ASSERT_EQUAL(ESP_OK, board_bsp_init());
-
-    // 驗證全範圍 0 ~ 255 調光皆能正常設定不崩潰
-    TEST_ASSERT_EQUAL(ESP_OK, board_set_backlight(0));
-    TEST_ASSERT_EQUAL(ESP_OK, board_set_backlight(64));
-    TEST_ASSERT_EQUAL(ESP_OK, board_set_backlight(128));
-    TEST_ASSERT_EQUAL(ESP_OK, board_set_backlight(192));
-    TEST_ASSERT_EQUAL(ESP_OK, board_set_backlight(255));
 }
 
 TEST_CASE("BSP: Mode button state read does not crash", "[board_bsp][gpio]")

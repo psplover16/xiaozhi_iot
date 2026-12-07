@@ -8,7 +8,6 @@ extern "C" {
 
 esp_err_t board_bsp_init(void);
 bool      board_btn_is_pressed(void);
-esp_err_t board_set_backlight(uint8_t duty);
 
 #ifdef __cplusplus
 }

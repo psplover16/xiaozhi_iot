@@ -137,7 +137,7 @@ Phase 6：斷網最舊優先補傳排空狀態機與整機聯調 (T-06-01 ~ T-06
     6. 新增 I2C 7-bit 位址：`I2C_ADDR_SHT41 (0x44)`、`I2C_ADDR_SGP41 (0x59)`。
   - **驗收標準**：引腳定義無任何重複或衝突，完全避開 ESP32-S3 Strapping 引腳（0, 3, 45, 46）與 Octal PSRAM 引腳（33~37）。
 
-- [ ] **T-00-05：拔除無效背光 PWM 電路與清理 BSP 介面 (`board_bsp.c`)**
+- [X] **T-00-05：拔除無效背光 PWM 電路與清理 BSP 介面 (`board_bsp.c`)**
   - **依賴項目**：`T-00-04`
   - **目標檔案**：
     - 修改 `components/board_bsp/board_bsp.c`（$\le 200$ 行）

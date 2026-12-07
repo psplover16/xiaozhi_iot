@@ -15,7 +15,6 @@ extern "C" {
 
 // 安全腳位定義（完全避開 0,3,19,20,26-37,43-46 與 38）
 #define BOARD_PIN_MODE_BTN          1
-#define BOARD_PIN_BACKLIGHT_PWM     2   // 舊版暫留（將於 T-00-05 與 LEDC 一併移除）
 #define BOARD_PIN_I2S_MIC_BCLK      4
 #define BOARD_PIN_I2S_MIC_WS        5
 #define BOARD_PIN_I2S_MIC_DIN       6
@@ -42,9 +41,8 @@ esp_err_t board_bsp_init(void);
 SemaphoreHandle_t board_get_i2c_mutex(void);
 SemaphoreHandle_t board_get_sd_mutex(void);
 
-// 人機介面控制（按鍵與狀態指示燈 PWM）
+// 人機介面控制（實體模式按鍵）
 bool      board_btn_is_pressed(void);
-esp_err_t board_set_backlight(uint8_t duty);
 
 // 執行緒安全 I2C 代理函式（內部自動加解 xI2cBusMutex 並匹配對應 dev_handle）
 esp_err_t board_i2c_write(uint8_t dev_addr, const uint8_t *data, size_t len);
