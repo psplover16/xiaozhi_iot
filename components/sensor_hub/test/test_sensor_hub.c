@@ -43,7 +43,6 @@ TEST_CASE("env_sensors drivers validate NULL arguments safely", "[env_sensors][p
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, env_ds3231_get_time(NULL));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, env_ds3231_set_time(NULL));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, env_gy30_read_lux(NULL));
-    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, env_dht22_read(NULL, NULL));
 }
 
 TEST_CASE("sensor_hub init and Core 1 polling task produce valid CRC16 records", "[sensor_hub][phase4]")

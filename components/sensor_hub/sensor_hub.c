@@ -34,7 +34,6 @@ static sensor_new_record_cb s_on_record_cb      = NULL;
 static bool                 s_initialized       = false;
 static bool                 s_ds3231_ready      = false;
 static bool                 s_gy30_ready        = false;
-static bool                 s_dht22_ready       = false;
 
 static sensor_record_t      s_latest_record     = {0};
 
@@ -58,17 +57,9 @@ static void sensor_hub_collect_once(sensor_record_t *out_rec)
     }
     out_rec->timestamp = (now > 0) ? (uint32_t)now : 0U;
 
-    /* 2. 讀取 DHT22 溫濕度（失敗時降級填入 INVALID 值） */
-    int16_t temp_x10 = INVALID_TEMP_VALUE;
-    uint16_t humi_x10 = INVALID_HUMI_VALUE;
-    if (s_dht22_ready && env_dht22_read(&temp_x10, &humi_x10) == ESP_OK) {
-        out_rec->temperature = temp_x10;
-        out_rec->humidity = humi_x10;
-        out_rec->status_flags |= REC_FLAG_DHT22_VALID;
-    } else {
-        out_rec->temperature = INVALID_TEMP_VALUE;
-        out_rec->humidity = INVALID_HUMI_VALUE;
-    }
+    /* 2. 溫濕度預設降級填入 INVALID 值（將於 T-01-02 / T-01-05 串接 SHT41） */
+    out_rec->temperature = INVALID_TEMP_VALUE;
+    out_rec->humidity = INVALID_HUMI_VALUE;
 
     /* 3. 讀取 GY-30 (BH1750) 環境光照度 */
     uint16_t lux = 0;
@@ -147,21 +138,13 @@ esp_err_t sensor_hub_init(sensor_new_record_cb on_record_cb)
         ESP_LOGW(TAG, "GY-30 unavailable; lux readings will degrade to 0");
     }
 
-    /* 初始化 DHT22 單匯流排溫濕度感測器 */
-    if (env_dht22_init() == ESP_OK) {
-        s_dht22_ready = true;
-    } else {
-        s_dht22_ready = false;
-        ESP_LOGW(TAG, "DHT22 init failed; temp/humi will degrade to INVALID");
-    }
-
     memset(&s_latest_record, 0, sizeof(s_latest_record));
     s_latest_record.temperature = INVALID_TEMP_VALUE;
     s_latest_record.humidity = INVALID_HUMI_VALUE;
 
     s_initialized = true;
-    ESP_LOGI(TAG, "sensor_hub initialized (RTC=%d, GY30=%d, DHT22=%d)",
-             s_ds3231_ready, s_gy30_ready, s_dht22_ready);
+    ESP_LOGI(TAG, "sensor_hub initialized (RTC=%d, GY30=%d)",
+             s_ds3231_ready, s_gy30_ready);
     return ESP_OK;
 }
 
