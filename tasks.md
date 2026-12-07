@@ -171,7 +171,7 @@ Phase 6：斷網最舊優先補傳排空狀態機與整機聯調 (T-06-01 ~ T-06
     2. 從 `CMakeLists.txt` 的 `SRCS` 清單中移除 `dht22.c`。
   - **驗收標準**：編譯無找不到 `dht22.h` 的殘留報錯。
 
-- [ ] **T-01-02：實作 Sensirion SHT41 I2C 溫濕度驅動與 CRC8 校驗 (`sht41.c`)**
+- [X] **T-01-02：實作 Sensirion SHT41 I2C 溫濕度驅動與 CRC8 校驗 (`sht41.c`)**
   - **依賴項目**：`T-01-01`
   - **目標檔案**：
     - 新增 `components/env_sensors/include/sht41.h`（$\le 70$ 行）

@@ -2,10 +2,12 @@ idf_component_register(
     SRCS
         "env_ds3231.c"
         "env_gy30.c"
+        "sht41.c"
     INCLUDE_DIRS
         "include"
         "."
     REQUIRES
         board_bsp
         board_config
+        freertos
 )
