@@ -190,7 +190,7 @@ Phase 6：斷網最舊優先補傳排空狀態機與整機聯調 (T-06-01 ~ T-06
   - **邊界處理**：將濕度限制在 `0.0f ~ 100.0f` 範圍內；若 I2C 無應答或 CRC 失敗，回傳 `ESP_ERR_INVALID_CRC` 並將輸出設為無效標記。
   - **驗收標準**：連續讀取 50 次成功率 100%，常溫常濕下數值在合理區間。
 
-- [ ] **T-01-03：實作 Sensirion SGP41 VOC/NOx 原始訊號驅動 (`sgp41.c`)**
+- [X] **T-01-03：實作 Sensirion SGP41 VOC/NOx 原始訊號驅動 (`sgp41.c`)**
   - **依賴項目**：`T-01-02`
   - **目標檔案**：
     - 新增 `components/env_sensors/include/sgp41.h`（$\le 80$ 行）
