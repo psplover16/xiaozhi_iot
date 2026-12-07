@@ -28,11 +28,13 @@ TEST_CASE("BSP: I2C Master Bus probe and scan core devices", "[board_bsp][i2c]")
     const uint8_t core_devices[] = {
         I2C_ADDR_OLED,   // 0x3C
         I2C_ADDR_GY30,   // 0x23
-        I2C_ADDR_DS3231, // 0x68
-        I2C_ADDR_EEPROM  // 0x50
+        I2C_ADDR_SHT41,  // 0x44
+        I2C_ADDR_EEPROM, // 0x50
+        I2C_ADDR_SGP41,  // 0x59
+        I2C_ADDR_DS3231  // 0x68
     };
 
-    ESP_LOGI(TAG, "Scanning I2C bus for 4 core devices...");
+    ESP_LOGI(TAG, "Scanning I2C bus for 6 core devices...");
     for (size_t i = 0; i < sizeof(core_devices); i++) {
         uint8_t addr = core_devices[i];
         bool online = board_i2c_is_device_online(addr);
