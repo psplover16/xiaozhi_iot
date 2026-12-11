@@ -6,7 +6,10 @@
 #include "system_types.h"
 
 static uint8_t s_mock[EEPROM_TOTAL_BYTES];
-static bool s_page_violated;
+static bool s_page_violated, s_shape_bad;
+static uint32_t s_write_count;
+static uint16_t s_last_addr;
+static size_t s_last_len;
 static synced_watermark_t s_wm;
 static bool s_wm_present, s_flush_ok;
 static size_t s_flushed, s_flush_partial; /* >0: 只落盤前綴並回失敗 */
@@ -16,6 +19,14 @@ static esp_err_t mock_wr(uint16_t a, const uint8_t *d, size_t l)
     if ((uint32_t)a + l > EEPROM_TOTAL_BYTES) return ESP_ERR_INVALID_ARG;
     if (l > EEPROM_PAGE_SIZE || (a % EEPROM_PAGE_SIZE) + l > EEPROM_PAGE_SIZE)
         s_page_violated = true;
+    if (l == EEPROM_RECORD_SIZE) { /* T-02-01 單筆寫入形狀 */
+        s_write_count++;
+        s_last_addr = a;
+        s_last_len = l;
+        if (a % EEPROM_RECORD_SIZE != 0U) s_shape_bad = true;
+    } else if (l != EEPROM_PAGE_SIZE) {
+        s_shape_bad = true; /* 僅允許 32B 紀錄或 64B 抹除頁 */
+    }
     memcpy(&s_mock[a], d, l);
     return ESP_OK;
 }
@@ -53,7 +64,7 @@ static esp_err_t flush_cb(const sensor_record_t *r, size_t n, size_t *out)
 static void reset_all(void)
 {
     memset(s_mock, 0xFF, sizeof(s_mock));
-    s_page_violated = false;
+    s_page_violated = false; s_shape_bad = false; s_write_count = 0;
     memset(&s_wm, 0, sizeof(s_wm));
     s_wm_present = false; s_flush_ok = false; s_flushed = 0; s_flush_partial = 0;
     eeprom_bb_set_watermark_store(wm_load, wm_save);
@@ -157,4 +168,27 @@ TEST_CASE("eeprom G-04: partial flush advances watermark prefix only",
     TEST_ASSERT_EQUAL_UINT32(3U, s_flushed);
     TEST_ASSERT_EQUAL_UINT16(0U, eeprom_bb_get_unsynced_count());
     TEST_ASSERT_EQUAL_UINT16(4U, s_wm.last_flushed_seq);
+}
+
+TEST_CASE("eeprom T-02-01: 32KB span, single 32B page writes, API aliases",
+          "[eeprom_blackbox]")
+{
+    reset_all();
+    push_seq(0U);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_write_count); /* 一筆一次寫入交易 */
+    TEST_ASSERT_EQUAL_UINT16(0U, s_last_addr);   /* 起始 0x0000 */
+    TEST_ASSERT_EQUAL_UINT32(32U, (uint32_t)s_last_len);
+    push_seq(1U);
+    TEST_ASSERT_EQUAL_UINT16(32U, s_last_addr);  /* 同頁第二筆 */
+    for (uint16_t i = 2U; i < 1024U; i++) push_seq(i);
+    TEST_ASSERT_EQUAL_UINT32(1024U, s_write_count);
+    TEST_ASSERT_EQUAL_UINT16(32736U, s_last_addr); /* slot 1023 = 32KB 尾 */
+    TEST_ASSERT_FALSE(s_page_violated);
+    TEST_ASSERT_FALSE(s_shape_bad);
+    TEST_ASSERT_EQUAL_UINT16(1024U, eeprom_bb_get_count());
+    eeprom_bb_reset_pointer(); /* 重掃推導，不抹除未同步 */
+    TEST_ASSERT_EQUAL_UINT16(1024U, eeprom_bb_get_unsynced_count());
+    uint16_t head = 0, total = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_find_write_head(&head, &total));
+    TEST_ASSERT_EQUAL_UINT16(1024U, total);
 }

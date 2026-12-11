@@ -55,6 +55,9 @@ esp_err_t eeprom_bb_save_config(const sys_config_t *cfg);
 
 esp_err_t eeprom_bb_push_record(const sensor_record_t *rec, uint8_t *out_alert_flags);
 uint16_t  eeprom_bb_get_record_count(void); /* 相容舊名 = 未同步筆數 */
+uint16_t  eeprom_bb_get_count(void);        /* T-02-01 簽章 = 未同步筆數 */
+/* T-02-01 簽章：重新掃描推導寫入指針；不抹除、不歸零覆寫未同步資料。 */
+void      eeprom_bb_reset_pointer(void);
 uint16_t  eeprom_bb_get_unsynced_count(void);
 bool      eeprom_bb_is_warn_threshold_reached(void);
 void      eeprom_bb_get_status(eeprom_bb_status_t *out);

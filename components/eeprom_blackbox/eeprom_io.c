@@ -1,4 +1,7 @@
-/** @file eeprom_io.c @brief Paged EEPROM IO split from eeprom_blackbox.c. */
+/** @file eeprom_io.c @brief T-02-01 paged EEPROM IO：整顆 32KB、slot i
+ * 位址 i*32（起始 0x0000，舊 0x0400 偏移已廢止）。單筆 32B 永不跨
+ * 64B 頁（addr%64 為 0 或 32），一次 I2C 交易寫完（2B 位址+32B），
+ * 之後延遲 6ms >= tWR 上限 5ms 等待晶片內部寫入週期。 */
 #include "eeprom_priv.h"
 #include <string.h>
 #include "board_config.h"

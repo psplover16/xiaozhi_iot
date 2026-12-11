@@ -124,3 +124,80 @@ esp_err_t eeprom_wm_mark_locked(bool synced, uint32_t epoch, uint16_t seq)
     eeprom_reclassify_queue_locked();
     return ESP_OK;
 }
+
+/* ---- T-02-01 API（自 eeprom_blackbox.c 拆出，單檔 <=300 行） ---- */
+esp_err_t eeprom_bb_read_records(uint16_t start_idx, sensor_record_t *out_buf, uint16_t count)
+{
+    if (out_buf == NULL) return ESP_ERR_INVALID_ARG;
+    if (!eeprom_lock()) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = ESP_OK;
+    if ((uint32_t)start_idx + count > s_eeprom_ctx.queue_count) {
+        err = ESP_ERR_INVALID_ARG;
+    }
+    for (uint16_t i = 0; err == ESP_OK && i < count; i++)
+        err = eeprom_io_read_bytes(
+            (uint16_t)(s_eeprom_ctx.queue[start_idx + i] * EEPROM_RECORD_SIZE),
+            (uint8_t *)&out_buf[i], sizeof(sensor_record_t));
+    eeprom_unlock();
+    return err;
+}
+
+esp_err_t eeprom_bb_try_flush(void)
+{
+    if (!eeprom_lock()) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = eeprom_try_flush_locked();
+    eeprom_unlock();
+    return err;
+}
+
+static esp_err_t mark(bool synced, uint32_t epoch, uint16_t seq)
+{
+    if (!eeprom_lock()) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = eeprom_wm_mark_locked(synced, epoch, seq);
+    if (err == ESP_OK && eeprom_legacy_migratable_locked())
+        err = eeprom_legacy_complete_locked();
+    eeprom_unlock();
+    return err;
+}
+esp_err_t eeprom_bb_mark_synced(uint32_t e, uint16_t s) { return mark(true, e, s); }
+esp_err_t eeprom_bb_mark_flushed(uint32_t e, uint16_t s) { return mark(false, e, s); }
+
+void eeprom_bb_get_watermark(synced_watermark_t *out)
+{
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    if (eeprom_lock()) { *out = s_eeprom_ctx.wm; eeprom_unlock(); }
+}
+
+esp_err_t eeprom_bb_clear_partition_b(void)
+{
+    if (!eeprom_lock()) return ESP_ERR_INVALID_STATE;
+    if (s_eeprom_ctx.queue_count > 0U || s_eeprom_ctx.corrupt_count > 0U ||
+        s_eeprom_ctx.legacy_pending) {
+        eeprom_unlock();
+        return ESP_ERR_INVALID_STATE; /* 禁止刪除未同步/未辨識資料 */
+    }
+    uint8_t erase[EEPROM_PAGE_SIZE];
+    memset(erase, 0xFF, sizeof(erase));
+    esp_err_t err = ESP_OK;
+    for (uint32_t a = 0; err == ESP_OK && a < EEPROM_TOTAL_BYTES; a += EEPROM_PAGE_SIZE)
+        err = eeprom_io_write_paged((uint16_t)a, erase, EEPROM_PAGE_SIZE);
+    if (err == ESP_OK) err = eeprom_scan_locked();
+    eeprom_unlock();
+    return err;
+}
+
+uint16_t eeprom_bb_get_count(void) { return eeprom_bb_get_unsynced_count(); }
+
+void eeprom_bb_reset_pointer(void)
+{
+    /* T-02-01 相容簽章的安全語意：不抹除、不歸零覆寫，重新掃描媒體
+     * 推導 write head/未同步佇列（G-03 不覆寫狀態機）。掃描失敗保留
+     * 原狀態並警告。 */
+    if (!eeprom_lock()) return;
+    esp_err_t err = eeprom_scan_locked();
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "reset_pointer rescan failed (%s), state retained",
+                 esp_err_to_name(err));
+    eeprom_unlock();
+}

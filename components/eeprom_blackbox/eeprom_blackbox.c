@@ -17,13 +17,13 @@ eeprom_bb_ctx_t s_eeprom_ctx = {
     .warn_pct = SYS_CONFIG_DEFAULT_EEPROM_WARN_PCT,
 };
 
-static bool lock(void)
+bool eeprom_lock(void)
 {
     if (!s_eeprom_ctx.initialized || s_eeprom_ctx.mutex == NULL) return false;
     xSemaphoreTake(s_eeprom_ctx.mutex, portMAX_DELAY);
     return true;
 }
-static void unlock(void) { xSemaphoreGive(s_eeprom_ctx.mutex); }
+void eeprom_unlock(void) { xSemaphoreGive(s_eeprom_ctx.mutex); }
 
 static void notify_warn_locked(bool full)
 {
@@ -35,7 +35,7 @@ static void notify_warn_locked(bool full)
                              s_eeprom_ctx.legacy_pending);
 }
 
-static esp_err_t try_flush_locked(void)
+esp_err_t eeprom_try_flush_locked(void)
 {
     if (s_eeprom_ctx.queue_count == 0U) {
         if (eeprom_legacy_migratable_locked())
@@ -133,18 +133,18 @@ static int find_writable_locked(void)
 esp_err_t eeprom_bb_push_record(const sensor_record_t *rec, uint8_t *out_alert_flags)
 {
     if (rec == NULL) return ESP_ERR_INVALID_ARG;
-    if (!lock()) return ESP_ERR_INVALID_STATE;
+    if (!eeprom_lock()) return ESP_ERR_INVALID_STATE;
     if (out_alert_flags != NULL) *out_alert_flags = STORAGE_ALERT_NONE;
     int idx = find_writable_locked();
     if (idx < 0) { /* 寫滿：嘗試轉存後再找，仍滿停止接受、不覆寫 */
-        (void)try_flush_locked();
+        (void)eeprom_try_flush_locked();
         idx = find_writable_locked();
     }
     if (idx < 0) {
         if (out_alert_flags != NULL)
             *out_alert_flags |= STORAGE_ALERT_EEPROM_WARN | STORAGE_ALERT_EEPROM_FULL;
         notify_warn_locked(true);
-        unlock();
+        eeprom_unlock();
         return ESP_ERR_NO_MEM;
     }
     sensor_record_t copy = *rec;
@@ -163,7 +163,7 @@ esp_err_t eeprom_bb_push_record(const sensor_record_t *rec, uint8_t *out_alert_f
         if (s_eeprom_ctx.slot_state[idx] != SLOT_PROCESSED)
             s_eeprom_ctx.slot_state[idx] = SLOT_REPAIR;
         s_eeprom_ctx.write_idx = (uint16_t)idx;
-        unlock();
+        eeprom_unlock();
         return err;
     }
     bool was_processed = s_eeprom_ctx.slot_state[idx] == SLOT_PROCESSED;
@@ -186,20 +186,20 @@ esp_err_t eeprom_bb_push_record(const sensor_record_t *rec, uint8_t *out_alert_f
         if (!s_eeprom_ctx.warn_active) { /* 跨門檻：警告並嘗試轉存 */
             s_eeprom_ctx.warn_active = true;
             notify_warn_locked(false);
-            (void)try_flush_locked();
+            (void)eeprom_try_flush_locked();
         }
     }
     if (s_eeprom_ctx.legacy_pending && out_alert_flags != NULL)
         *out_alert_flags |= STORAGE_ALERT_EEPROM_LEGACY;
-    unlock();
+    eeprom_unlock();
     return ESP_OK;
 }
 
 uint16_t eeprom_bb_get_unsynced_count(void)
 {
-    if (!lock()) return 0U;
+    if (!eeprom_lock()) return 0U;
     uint16_t n = s_eeprom_ctx.queue_count;
-    unlock();
+    eeprom_unlock();
     return n;
 }
 uint16_t eeprom_bb_get_record_count(void) { return eeprom_bb_get_unsynced_count(); }
@@ -213,7 +213,7 @@ void eeprom_bb_get_status(eeprom_bb_status_t *out)
 {
     if (out == NULL) return;
     memset(out, 0, sizeof(*out));
-    if (!lock()) return;
+    if (!eeprom_lock()) return;
     out->unsynced_count = s_eeprom_ctx.queue_count;
     out->valid_count = s_eeprom_ctx.valid_count;
     out->corrupt_count = s_eeprom_ctx.corrupt_count;
@@ -226,76 +226,16 @@ void eeprom_bb_get_status(eeprom_bb_status_t *out)
     out->max_epoch = s_eeprom_ctx.max_epoch;
     out->max_seq = s_eeprom_ctx.max_seq;
     out->watermark = s_eeprom_ctx.wm;
-    unlock();
+    eeprom_unlock();
 }
 
 esp_err_t eeprom_find_write_head(uint16_t *out_write_idx, uint16_t *out_total_count)
 {
     if (out_write_idx == NULL || out_total_count == NULL) return ESP_ERR_INVALID_ARG;
-    if (!lock()) return ESP_ERR_INVALID_STATE;
+    if (!eeprom_lock()) return ESP_ERR_INVALID_STATE;
     *out_write_idx = s_eeprom_ctx.write_idx;
     *out_total_count = s_eeprom_ctx.queue_count;
-    unlock();
+    eeprom_unlock();
     return ESP_OK;
 }
 
-esp_err_t eeprom_bb_read_records(uint16_t start_idx, sensor_record_t *out_buf, uint16_t count)
-{
-    if (out_buf == NULL) return ESP_ERR_INVALID_ARG;
-    if (!lock()) return ESP_ERR_INVALID_STATE;
-    esp_err_t err = ESP_OK;
-    if ((uint32_t)start_idx + count > s_eeprom_ctx.queue_count) {
-        err = ESP_ERR_INVALID_ARG;
-    }
-    for (uint16_t i = 0; err == ESP_OK && i < count; i++)
-        err = eeprom_io_read_bytes(
-            (uint16_t)(s_eeprom_ctx.queue[start_idx + i] * EEPROM_RECORD_SIZE),
-            (uint8_t *)&out_buf[i], sizeof(sensor_record_t));
-    unlock();
-    return err;
-}
-
-esp_err_t eeprom_bb_try_flush(void)
-{
-    if (!lock()) return ESP_ERR_INVALID_STATE;
-    esp_err_t err = try_flush_locked();
-    unlock();
-    return err;
-}
-
-static esp_err_t mark(bool synced, uint32_t epoch, uint16_t seq)
-{
-    if (!lock()) return ESP_ERR_INVALID_STATE;
-    esp_err_t err = eeprom_wm_mark_locked(synced, epoch, seq);
-    if (err == ESP_OK && eeprom_legacy_migratable_locked())
-        err = eeprom_legacy_complete_locked();
-    unlock();
-    return err;
-}
-esp_err_t eeprom_bb_mark_synced(uint32_t e, uint16_t s) { return mark(true, e, s); }
-esp_err_t eeprom_bb_mark_flushed(uint32_t e, uint16_t s) { return mark(false, e, s); }
-
-void eeprom_bb_get_watermark(synced_watermark_t *out)
-{
-    if (out == NULL) return;
-    memset(out, 0, sizeof(*out));
-    if (lock()) { *out = s_eeprom_ctx.wm; unlock(); }
-}
-
-esp_err_t eeprom_bb_clear_partition_b(void)
-{
-    if (!lock()) return ESP_ERR_INVALID_STATE;
-    if (s_eeprom_ctx.queue_count > 0U || s_eeprom_ctx.corrupt_count > 0U ||
-        s_eeprom_ctx.legacy_pending) {
-        unlock();
-        return ESP_ERR_INVALID_STATE; /* 禁止刪除未同步/未辨識資料 */
-    }
-    uint8_t erase[EEPROM_PAGE_SIZE];
-    memset(erase, 0xFF, sizeof(erase));
-    esp_err_t err = ESP_OK;
-    for (uint32_t a = 0; err == ESP_OK && a < EEPROM_TOTAL_BYTES; a += EEPROM_PAGE_SIZE)
-        err = eeprom_io_write_paged((uint16_t)a, erase, EEPROM_PAGE_SIZE);
-    if (err == ESP_OK) err = eeprom_scan_locked();
-    unlock();
-    return err;
-}

@@ -49,6 +49,9 @@ esp_err_t eeprom_io_write_paged(uint16_t addr, const uint8_t *data, size_t len);
 esp_err_t eeprom_io_read_bytes(uint16_t addr, uint8_t *data, size_t len);
 
 /* eeprom_search.c：開機掃描（write head/未同步/max seq/舊佈局判定） */
+bool eeprom_lock(void);
+void eeprom_unlock(void);
+esp_err_t eeprom_try_flush_locked(void);
 esp_err_t eeprom_scan_locked(void);
 bool eeprom_slot_writable(uint16_t idx);
 uint16_t eeprom_warn_threshold(void);
