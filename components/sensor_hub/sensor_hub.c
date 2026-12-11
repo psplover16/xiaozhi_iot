@@ -1,259 +1,264 @@
+/**
+ * @file sensor_hub.c
+ * @brief T-01-05 async sampling hub (Core 0, prio 5, 1s tick):
+ *        SGP41 fixed 1s, SHT41/GY-30 per config, live cache + peaks,
+ *        archive record every log_interval_sec via callback.
+ *        Sensor failure degrades that channel only (status mask).
+ */
 #include "sensor_hub.h"
-
-#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <sys/time.h>
-
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_sntp.h"
 #include "esp_log.h"
-
 #include "board_config.h"
-#include "system_types.h"
 #include "board_bsp.h"
 #include "env_sensors_drv.h"
+#include "sht41.h"
+#include "sgp41.h"
 
 static const char *TAG = "sensor_hub";
+#define HUB_TICK_MS            1000U
+#define HUB_TASK_STACK         5120U
+#define HUB_TASK_PRIO          5U
+#define HUB_TASK_CORE          0
+#define SGP41_WARMUP_SEC       45U
+#define SNTP_TIMEOUT_MS        10000U
+#define VALID_EPOCH_THRESHOLD  1704067200
 
-#define SENSOR_POLL_INTERVAL_MS     2000U
-#define SENSOR_POLL_TASK_STACK      4096U
-#define SENSOR_POLL_TASK_PRIO       5U
-#define SENSOR_POLL_TASK_CORE       1
-#define SNTP_SYNC_TIMEOUT_MS        10000U
-#define SNTP_SYNC_POLL_STEP_MS      200U
-#define VALID_EPOCH_THRESHOLD       1704067200 /* 2024-01-01 00:00:00 UTC */
+static sensor_new_record_cb s_cb = NULL;
+static TaskHandle_t s_task = NULL;
+static bool s_init = false, s_ds3231 = false, s_gy30 = false;
+static bool s_sht41 = false, s_sgp41 = false;
+static sensor_live_cache_t s_cache = {0};
+static seq_state_t s_seq = {0};
+static volatile uint16_t s_sht_sec = SYS_CONFIG_DEFAULT_SHT41_SEC;
+static volatile uint16_t s_gy_sec = SYS_CONFIG_DEFAULT_GY30_SEC;
+static volatile uint16_t s_log_sec = SYS_CONFIG_DEFAULT_LOG_SEC;
+static uint32_t s_sgp_ticks = 0;
 
-static SemaphoreHandle_t    s_hub_mutex         = NULL;
-static TaskHandle_t         s_poll_task_handle  = NULL;
-static sensor_new_record_cb s_on_record_cb      = NULL;
-
-static bool                 s_initialized       = false;
-static bool                 s_ds3231_ready      = false;
-static bool                 s_gy30_ready        = false;
-
-static sensor_record_t      s_latest_record     = {0};
-static seq_state_t          s_seq_state         = {0};
-
-static void sensor_hub_collect_once(sensor_record_t *out_rec)
+void sensor_hub_set_intervals(uint16_t sht41_sec, uint16_t gy30_sec, uint16_t log_sec)
 {
-    memset(out_rec, 0, sizeof(sensor_record_t));
-
-    /* 1. 取得系統時間並驗證 DS3231 RTC 狀態 */
-    time_t now = time(NULL);
-    if (s_ds3231_ready) {
-        struct tm rtc_tm = {0};
-        if (env_ds3231_get_time(&rtc_tm) == ESP_OK) {
-            out_rec->status_flags |= REC_FLAG_RTC_SYNCED;
-            /* 若系統時鐘尚未有效同步，從 DS3231 補同步 */
-            if (now < VALID_EPOCH_THRESHOLD) {
-                if (env_ds3231_sync_to_system() == ESP_OK) {
-                    now = time(NULL);
-                }
-            }
-        }
-    }
-    out_rec->timestamp = (now > 0) ? (uint32_t)now : 0U;
-
-    /* 2. 溫濕度預設降級填入 INVALID 值（將於 T-01-02 / T-01-05 串接 SHT41） */
-    out_rec->temperature = INVALID_TEMP_VALUE;
-    out_rec->humidity = INVALID_HUMI_VALUE;
-
-    /* 3. 讀取 GY-30 (BH1750) 環境光照度 */
-    uint16_t lux = 0;
-    if (s_gy30_ready && env_gy30_read_lux(&lux) == ESP_OK) {
-        out_rec->lux = lux;
-        out_rec->status_flags |= REC_FLAG_GY30_VALID;
-    } else {
-        out_rec->lux = 0;
-    }
-
-    /* 4. G-02: 只有歸檔紀錄配發 seq（重傳/轉存不改 seq），並統一 CRC32 */
-    uint32_t epoch = 0; uint16_t seq = 0;
-    (void)seq_state_allocate(&s_seq_state, &epoch, &seq);
-    out_rec->seq_id = seq;
-    sensor_record_set_epoch(out_rec, epoch);
-    sensor_record_finalize_crc32(out_rec);
+    s_sht_sec = sht41_sec ? sht41_sec : SYS_CONFIG_DEFAULT_SHT41_SEC;
+    s_gy_sec = gy30_sec ? gy30_sec : SYS_CONFIG_DEFAULT_GY30_SEC;
+    s_log_sec = log_sec ? log_sec : SYS_CONFIG_DEFAULT_LOG_SEC;
 }
 
-static void task_sensor_poll(void *arg)
+esp_err_t sensor_hub_get_live_cache(sensor_live_cache_t *out)
 {
-    (void)arg;
-    TickType_t last_wake_time = xTaskGetTickCount();
-    const TickType_t poll_period = pdMS_TO_TICKS(SENSOR_POLL_INTERVAL_MS);
-
-    ESP_LOGI(TAG, "task_sensor_poll started on Core %d (period=%u ms)",
-             xPortGetCoreID(), SENSOR_POLL_INTERVAL_MS);
-
-    while (1) {
-        sensor_record_t rec;
-        sensor_hub_collect_once(&rec);
-
-        if (xSemaphoreTake(s_hub_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            s_latest_record = rec;
-            xSemaphoreGive(s_hub_mutex);
-        }
-
-        if (s_on_record_cb != NULL) {
-            s_on_record_cb(&rec);
-        }
-
-        vTaskDelayUntil(&last_wake_time, poll_period);
-    }
+    if (out == NULL || s_cache.cache_mutex == NULL) return ESP_ERR_INVALID_ARG;
+    sensor_cache_copy_snapshot(&s_cache, out);
+    return ESP_OK;
 }
 
 void sensor_hub_seq_observe(const sensor_record_t *rec)
 {
-    seq_state_observe_record(&s_seq_state, rec);
+    seq_state_observe_record(&s_seq, rec);
 }
 
 void sensor_hub_seq_init_from_scan(const sensor_record_t *recs, size_t count,
                                    const synced_watermark_t *wm)
 {
     size_t skipped = 0;
-    seq_state_init_from_scan(&s_seq_state, recs, count, wm, &skipped);
-    ESP_LOGI(TAG, "seq continuation: epoch=%lu next=%u (scanned=%u skipped_crc=%u)",
-             (unsigned long)s_seq_state.seq_epoch, s_seq_state.next_seq,
+    seq_state_init_from_scan(&s_seq, recs, count, wm, &skipped);
+    ESP_LOGI(TAG, "seq continuation: epoch=%lu next=%u scanned=%u skipped_crc=%u",
+             (unsigned long)s_seq.seq_epoch, s_seq.next_seq,
              (unsigned)count, (unsigned)skipped);
+}
+
+static void cache_lock(void) { xSemaphoreTake(s_cache.cache_mutex, portMAX_DELAY); }
+static void cache_unlock(void) { xSemaphoreGive(s_cache.cache_mutex); }
+
+static void sample_sht41(uint32_t now)
+{
+    float t = 0, h = 0;
+    if (s_sht41 && sht41_read(&t, &h) == ESP_OK) {
+        cache_lock();
+        s_cache.current_temp = t; s_cache.current_humi = h;
+        s_cache.last_update_sht41 = now;
+        s_cache.sensor_status_mask |= SENSOR_STATUS_SHT41_VALID;
+        cache_unlock();
+    } else {
+        cache_lock(); /* 失敗沿用上次值，僅清 valid 標記 */
+        s_cache.sensor_status_mask &= (uint16_t)~SENSOR_STATUS_SHT41_VALID;
+        cache_unlock();
+    }
+}
+
+static void sample_gy30(uint32_t now)
+{
+    uint16_t lux = 0;
+    if (s_gy30 && env_gy30_read_lux(&lux) == ESP_OK) {
+        cache_lock();
+        s_cache.current_lux = lux; s_cache.last_update_gy30 = now;
+        s_cache.sensor_status_mask |= SENSOR_STATUS_GY30_VALID;
+        cache_unlock();
+    } else {
+        cache_lock();
+        s_cache.sensor_status_mask &= (uint16_t)~SENSOR_STATUS_GY30_VALID;
+        cache_unlock();
+    }
+}
+
+static void sample_sgp41(uint32_t now)
+{
+    s_sgp_ticks++;
+    float t = SGP41_DEFAULT_COMP_TEMP_C, h = SGP41_DEFAULT_COMP_HUMI_RH;
+    cache_lock();
+    if (s_cache.sensor_status_mask & SENSOR_STATUS_SHT41_VALID) {
+        t = s_cache.current_temp; h = s_cache.current_humi;
+    }
+    cache_unlock();
+    int32_t voc = 0, nox = 0;
+    bool warmup = (s_sgp_ticks <= SGP41_WARMUP_SEC);
+    if (s_sgp41 && sgp41_get_indices(t, h, &voc, &nox) == ESP_OK) {
+        voc = (voc < 0) ? 0 : ((voc > 500) ? 500 : voc);
+        nox = (nox < 0) ? 0 : ((nox > 500) ? 500 : nox);
+        cache_lock();
+        s_cache.current_voc = (uint16_t)voc;
+        s_cache.current_nox = (uint16_t)nox;
+        if ((uint16_t)voc > s_cache.window_peak_voc) s_cache.window_peak_voc = (uint16_t)voc;
+        if ((uint16_t)nox > s_cache.window_peak_nox) s_cache.window_peak_nox = (uint16_t)nox;
+        s_cache.last_update_sgp41 = now;
+        s_cache.sensor_status_mask &= (uint16_t)~SENSOR_STATUS_SGP41_VALID;
+        if (warmup) s_cache.sensor_status_mask |= SENSOR_STATUS_SGP41_WARMUP;
+        else {
+            s_cache.sensor_status_mask &= (uint16_t)~SENSOR_STATUS_SGP41_WARMUP;
+            s_cache.sensor_status_mask |= SENSOR_STATUS_SGP41_VALID;
+        }
+        cache_unlock();
+    } else {
+        cache_lock();
+        s_cache.sensor_status_mask &= (uint16_t)~(SENSOR_STATUS_SGP41_VALID |
+                                                  SENSOR_STATUS_SGP41_WARMUP);
+        cache_unlock();
+    }
+}
+
+esp_err_t sensor_hub_build_record_snapshot(sensor_record_t *out)
+{
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    time_t now = time(NULL);
+    if (s_ds3231 && now < VALID_EPOCH_THRESHOLD) {
+        if (env_ds3231_sync_to_system() == ESP_OK) now = time(NULL);
+    }
+    out->timestamp = (now > 0) ? (uint32_t)now : 0U;
+    cache_lock();
+    uint16_t mask = s_cache.sensor_status_mask;
+    out->temperature = (mask & SENSOR_STATUS_SHT41_VALID)
+        ? (int16_t)(s_cache.current_temp * 10.0f) : INVALID_TEMP_VALUE;
+    out->humidity = (mask & SENSOR_STATUS_SHT41_VALID)
+        ? (uint16_t)(s_cache.current_humi * 10.0f) : INVALID_HUMI_VALUE;
+    out->lux = (mask & SENSOR_STATUS_GY30_VALID) ? s_cache.current_lux : 0U;
+    out->voc_index = (mask & SENSOR_STATUS_SGP41_VALID)
+        ? s_cache.current_voc : INVALID_VOC_VALUE;
+    out->nox_index = (mask & SENSOR_STATUS_SGP41_VALID)
+        ? s_cache.current_nox : INVALID_NOX_VALUE;
+    out->peak_voc = s_cache.window_peak_voc;
+    /* 原子重置視窗峰值為當前值，開啟下一歸檔週期 */
+    s_cache.window_peak_voc = s_cache.current_voc;
+    s_cache.window_peak_nox = s_cache.current_nox;
+    cache_unlock();
+    if (mask & SENSOR_STATUS_SHT41_VALID) out->status_flags |= REC_FLAG_SHT41_VALID;
+    if (mask & SENSOR_STATUS_SGP41_VALID) out->status_flags |= REC_FLAG_SGP41_VALID;
+    if (mask & SENSOR_STATUS_GY30_VALID) out->status_flags |= REC_FLAG_GY30_VALID;
+    if (s_ds3231) out->status_flags |= REC_FLAG_RTC_SYNCED;
+    uint32_t epoch = 0; uint16_t seq = 0;
+    (void)seq_state_allocate(&s_seq, &epoch, &seq);
+    out->seq_id = seq;
+    sensor_record_set_epoch(out, epoch);
+    sensor_record_finalize_crc32(out);
+    return ESP_OK;
+}
+
+static void sensor_hub_task(void *arg)
+{
+    (void)arg;
+    TickType_t last = xTaskGetTickCount();
+    uint32_t tick = 0;
+    ESP_LOGI(TAG, "sensor_hub_task Core %d prio %d (SGP41 1s, SHT41 %us, GY30 %us, log %us)",
+             xPortGetCoreID(), HUB_TASK_PRIO, s_sht_sec, s_gy_sec, s_log_sec);
+    while (1) {
+        uint32_t now = (uint32_t)time(NULL);
+        if (tick % s_sht_sec == 0U) sample_sht41(now);
+        sample_sgp41(now); /* 固定 1 秒，不受設定影響 */
+        if (tick % s_gy_sec == 0U) sample_gy30(now);
+        tick++;
+        if (tick % s_log_sec == 0U && s_cb != NULL) {
+            sensor_record_t rec;
+            if (sensor_hub_build_record_snapshot(&rec) == ESP_OK) s_cb(&rec);
+        }
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(HUB_TICK_MS));
+    }
 }
 
 esp_err_t sensor_hub_init(sensor_new_record_cb on_record_cb)
 {
-    if (s_hub_mutex == NULL) {
-        s_hub_mutex = xSemaphoreCreateMutex();
-        if (s_hub_mutex == NULL) {
-            ESP_LOGE(TAG, "Failed to create sensor_hub mutex");
-            return ESP_ERR_NO_MEM;
-        }
+    if (s_cache.cache_mutex == NULL) {
+        s_cache.cache_mutex = xSemaphoreCreateMutex();
+        if (s_cache.cache_mutex == NULL) return ESP_ERR_NO_MEM;
     }
-
-    /* 若尚未設定時區，預設使用 UTC+8 (CST-8) 以維持 RTC 與日期換算一致性 */
-    if (getenv("TZ") == NULL) {
-        setenv("TZ", "CST-8", 1);
-        tzset();
-    }
-
-    s_on_record_cb = on_record_cb;
-
-    /* 初始化 DS3231 並嘗試將硬體時間同步至系統時鐘 */
-    if (env_ds3231_init() == ESP_OK) {
-        s_ds3231_ready = true;
-        if (env_ds3231_sync_to_system() != ESP_OK) {
-            ESP_LOGW(TAG, "DS3231 online but initial system clock sync failed");
-        }
-    } else {
-        s_ds3231_ready = false;
-        ESP_LOGW(TAG, "DS3231 unavailable; running without hardware RTC backup");
-    }
-
-    /* 初始化 GY-30 光照感測器 */
-    if (env_gy30_init() == ESP_OK) {
-        s_gy30_ready = true;
-    } else {
-        s_gy30_ready = false;
-        ESP_LOGW(TAG, "GY-30 unavailable; lux readings will degrade to 0");
-    }
-
-    memset(&s_latest_record, 0, sizeof(s_latest_record));
-    s_latest_record.temperature = INVALID_TEMP_VALUE;
-    s_latest_record.humidity = INVALID_HUMI_VALUE;
-
-    s_initialized = true;
-    ESP_LOGI(TAG, "sensor_hub initialized (RTC=%d, GY30=%d)",
-             s_ds3231_ready, s_gy30_ready);
+    if (getenv("TZ") == NULL) { setenv("TZ", "CST-8", 1); tzset(); }
+    s_cb = on_record_cb;
+    s_ds3231 = (env_ds3231_init() == ESP_OK);
+    if (s_ds3231) (void)env_ds3231_sync_to_system();
+    s_gy30 = (env_gy30_init() == ESP_OK);
+    s_sht41 = (sht41_init() == ESP_OK);
+    s_sgp41 = (sgp41_init() == ESP_OK);
+    if (s_sgp41) sgp41_algo_init();
+    s_sgp_ticks = 0;
+    cache_lock();
+    s_cache.current_temp = 0; s_cache.current_humi = 0;
+    s_cache.current_voc = INVALID_VOC_VALUE; s_cache.current_nox = INVALID_NOX_VALUE;
+    s_cache.sensor_status_mask = s_ds3231 ? SENSOR_STATUS_RTC_VALID : 0U;
+    cache_unlock();
+    s_init = true;
+    ESP_LOGI(TAG, "sensor_hub init RTC=%d GY30=%d SHT41=%d SGP41=%d",
+             s_ds3231, s_gy30, s_sht41, s_sgp41);
     return ESP_OK;
 }
 
 esp_err_t sensor_hub_start_task(void)
 {
-    if (!s_initialized) {
-        ESP_LOGE(TAG, "sensor_hub_start_task called before sensor_hub_init");
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    if (s_poll_task_handle != NULL) {
-        ESP_LOGW(TAG, "task_sensor_poll is already running");
-        return ESP_OK;
-    }
-
-    BaseType_t ret = xTaskCreatePinnedToCore(
-        task_sensor_poll,
-        "task_sensor_poll",
-        SENSOR_POLL_TASK_STACK,
-        NULL,
-        SENSOR_POLL_TASK_PRIO,
-        &s_poll_task_handle,
-        SENSOR_POLL_TASK_CORE
-    );
-
-    if (ret != pdPASS) {
-        s_poll_task_handle = NULL;
-        ESP_LOGE(TAG, "Failed to create task_sensor_poll on Core %d", SENSOR_POLL_TASK_CORE);
+    if (!s_init) return ESP_ERR_INVALID_STATE;
+    if (s_task != NULL) return ESP_OK;
+    if (xTaskCreatePinnedToCore(sensor_hub_task, "sensor_hub_task", HUB_TASK_STACK,
+                                NULL, HUB_TASK_PRIO, &s_task, HUB_TASK_CORE) != pdPASS) {
+        s_task = NULL;
         return ESP_ERR_NO_MEM;
     }
-
     return ESP_OK;
 }
 
 esp_err_t sensor_hub_sync_ntp(void)
 {
-    ESP_LOGI(TAG, "Starting SNTP time synchronization...");
-
-    if (esp_sntp_enabled()) {
-        esp_sntp_stop();
-    }
-
+    if (esp_sntp_enabled()) esp_sntp_stop();
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "pool.ntp.org");
     esp_sntp_setservername(1, "time.google.com");
     esp_sntp_init();
-
-    uint32_t elapsed_ms = 0;
+    uint32_t elapsed = 0;
     while (sntp_get_sync_status() != SNTP_SYNC_STATUS_COMPLETED) {
-        if (elapsed_ms >= SNTP_SYNC_TIMEOUT_MS) {
-            ESP_LOGW(TAG, "SNTP sync timed out after %u ms", SNTP_SYNC_TIMEOUT_MS);
-            return ESP_ERR_TIMEOUT;
-        }
-        vTaskDelay(pdMS_TO_TICKS(SNTP_SYNC_POLL_STEP_MS));
-        elapsed_ms += SNTP_SYNC_POLL_STEP_MS;
+        if (elapsed >= SNTP_TIMEOUT_MS) return ESP_ERR_TIMEOUT;
+        vTaskDelay(pdMS_TO_TICKS(200));
+        elapsed += 200U;
     }
-
-    time_t now = 0;
-    struct tm local_tm = {0};
-    time(&now);
-    localtime_r(&now, &local_tm);
-
-    ESP_LOGI(TAG, "SNTP synced: %04d-%02d-%02d %02d:%02d:%02d",
-             local_tm.tm_year + 1900, local_tm.tm_mon + 1, local_tm.tm_mday,
-             local_tm.tm_hour, local_tm.tm_min, local_tm.tm_sec);
-
-    if (!s_ds3231_ready) {
-        ESP_LOGW(TAG, "DS3231 offline; skipped hardware RTC calibration");
-        return ESP_ERR_NOT_FOUND;
-    }
-
-    esp_err_t ret = env_ds3231_set_time(&local_tm);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to calibrate DS3231 after SNTP sync: %s", esp_err_to_name(ret));
-        return ret;
-    }
-
-    ESP_LOGI(TAG, "DS3231 RTC calibrated successfully from SNTP");
-    return ESP_OK;
+    time_t now = time(NULL);
+    struct tm tmv = {0};
+    localtime_r(&now, &tmv);
+    if (!s_ds3231) return ESP_ERR_NOT_FOUND;
+    return env_ds3231_set_time(&tmv);
 }
 
 uint32_t sensor_hub_get_date_yyyymmdd(uint32_t unix_ts)
 {
     time_t ts = (time_t)unix_ts;
-    struct tm tm_info = {0};
-    localtime_r(&ts, &tm_info);
-
-    uint32_t year  = (uint32_t)(tm_info.tm_year + 1900);
-    uint32_t month = (uint32_t)(tm_info.tm_mon + 1);
-    uint32_t day   = (uint32_t)tm_info.tm_mday;
-
-    return (year * 10000U) + (month * 100U) + day;
+    struct tm tmv = {0};
+    localtime_r(&ts, &tmv);
+    return (uint32_t)(tmv.tm_year + 1900) * 10000U +
+           (uint32_t)(tmv.tm_mon + 1) * 100U + (uint32_t)tmv.tm_mday;
 }

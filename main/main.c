@@ -200,9 +200,11 @@ void app_main(void)
         net_manager_get_config_copy(&cfg);
         (void)audio_engine_set_volume(cfg.system_volume);
         eeprom_bb_set_warn_pct(cfg.eeprom_warn_pct);
+        sensor_hub_set_intervals(cfg.sht41_interval_sec, cfg.gy30_interval_sec,
+                                 cfg.log_interval_sec);
     }
 
-    /* 7. 啟動 Core 1 即時任務與離線語音識別橋接器 */
+    /* 7. 啟動即時任務（sensor_hub Core 0）與離線語音識別橋接器 */
     ESP_ERROR_CHECK_WITHOUT_ABORT(sensor_hub_start_task());
     ESP_ERROR_CHECK_WITHOUT_ABORT(audio_engine_start_task());
     ESP_ERROR_CHECK_WITHOUT_ABORT(app_sr_bridge_init());

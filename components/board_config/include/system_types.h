@@ -94,6 +94,11 @@ bool     seq_record_is_synced(const sensor_record_t *rec, const synced_watermark
 int      seq_compare(uint32_t epoch_a, uint16_t seq_a, uint32_t epoch_b, uint16_t seq_b);
 
 #define SENSOR_CACHE_MUTEX_TIMEOUT_MS 50U
+#define SENSOR_STATUS_SHT41_VALID  (1U << 0)
+#define SENSOR_STATUS_SGP41_VALID  (1U << 1)
+#define SENSOR_STATUS_GY30_VALID   (1U << 2)
+#define SENSOR_STATUS_SGP41_WARMUP (1U << 3)
+#define SENSOR_STATUS_RTC_VALID    (1U << 4)
 
 typedef struct {
     float    current_temp;         // 當前溫度 (°C)

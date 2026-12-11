@@ -51,9 +51,10 @@ TEST_CASE("sensor_hub init and polling task produce valid CRC32 records", "[sens
     memset(&s_test_last_rec, 0, sizeof(s_test_last_rec));
 
     TEST_ASSERT_EQUAL(ESP_OK, sensor_hub_init(test_on_sensor_record));
+    sensor_hub_set_intervals(1U, 1U, 2U);
     TEST_ASSERT_EQUAL(ESP_OK, sensor_hub_start_task());
 
-    /* 等待至少一個 2 秒採集週期完成 */
+    /* 等待至少一個歸檔週期（log=2s）完成 */
     vTaskDelay(pdMS_TO_TICKS(2300));
 
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1U, s_test_cb_count);
@@ -91,4 +92,11 @@ TEST_CASE("G-02 seq wrap increments epoch and scan skips CRC failures", "[sensor
     TEST_ASSERT_EQUAL_UINT16(0U, seq);
     synced_watermark_t lost = {.valid = false};
     TEST_ASSERT_FALSE(seq_record_is_synced(&recs[0], &lost));
+}
+
+TEST_CASE("T-01-05 live cache snapshot is readable", "[sensor_hub][t0105]")
+{
+    sensor_live_cache_t cache = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, sensor_hub_get_live_cache(&cache));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, sensor_hub_get_live_cache(NULL));
 }
