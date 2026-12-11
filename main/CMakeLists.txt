@@ -3,6 +3,7 @@ idf_component_register(
         "main.c"
         "app_storage_sync.c"
         "app_storage_sd_sync.c"
+        "app_storage_flush.c"
         "app_media_voice.c"
         "app_sr_bridge.c"
     INCLUDE_DIRS

@@ -14,10 +14,14 @@ extern "C" {
 #endif
 typedef esp_err_t (*eeprom_io_write_fn)(uint16_t mem_addr, const uint8_t *data, size_t len);
 typedef esp_err_t (*eeprom_io_read_fn)(uint16_t mem_addr, uint8_t *data, size_t len);
-/* 轉存 callback：records 為未同步紀錄（舊到新）。僅在 SD 落盤+驗證成功
- * 後回 ESP_OK，模組才更新 last_flushed watermark 並回收 slot。
- * callback 執行期間持有模組 mutex，禁止回呼 eeprom_bb_* API。 */
-typedef esp_err_t (*eeprom_overflow_flush_cb)(const sensor_record_t *records, size_t count);
+/* 轉存 callback（G-04 交易）：records 為未同步紀錄（舊到新）。
+ * *out_flushed 回報已 SD 落盤+read-back 驗證成功的前綴筆數（可為部分
+ * 成功）：模組據此推進 last_flushed watermark 只回收該前綴，其餘保留
+ * 未同步待重試；全部成功才回 ESP_OK。callback 期間持有模組 mutex，
+ * 禁止回呼 eeprom_bb_* API。 */
+typedef esp_err_t (*eeprom_overflow_flush_cb)(const sensor_record_t *records,
+                                              size_t count,
+                                              size_t *out_flushed);
 /* 警告 callback：達 warn_pct、寫滿、舊佈局待遷移時呼叫（同上禁回呼）。 */
 typedef void (*eeprom_warn_cb)(uint16_t unsynced, bool full, bool legacy_pending);
 /* watermark 儲存注入（測試用；未注入時用 NVS "seq_wm"）。load 回

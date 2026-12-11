@@ -20,7 +20,12 @@ void      app_storage_on_sensor_record(const sensor_record_t *rec);
 esp_err_t app_storage_on_offline_record(const sensor_record_t *rec, void *ctx);
 void      app_storage_get_status(uint16_t *out_eeprom_cnt, bool *out_sd_mounted,
                                  uint32_t *out_sd_free_mb, void *ctx);
-esp_err_t app_storage_eeprom_flush_to_sd(const sensor_record_t *records, size_t count);
+/* G-04 flush callback（符合 eeprom_overflow_flush_cb）：out_flushed 為
+ * 已 SD 落盤驗證前綴筆數。實作於 app_storage_flush.c。 */
+esp_err_t app_storage_eeprom_flush_to_sd(const sensor_record_t *records,
+                                         size_t count, size_t *out_flushed);
+uint32_t  app_storage_date_utc8(uint32_t unix_ts);
+void      app_storage_refresh_alert_flags(uint8_t eeprom_flags);
 void      app_storage_register_sync_sources(void);
 void      app_storage_sd_reset(void);
 esp_err_t app_storage_sd_peek_batch(sensor_record_t *out_buf, size_t max_count,

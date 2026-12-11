@@ -9,7 +9,7 @@ static uint8_t s_mock[EEPROM_TOTAL_BYTES];
 static bool s_page_violated;
 static synced_watermark_t s_wm;
 static bool s_wm_present, s_flush_ok;
-static size_t s_flushed;
+static size_t s_flushed, s_flush_partial; /* >0: 只落盤前綴並回失敗 */
 
 static esp_err_t mock_wr(uint16_t a, const uint8_t *d, size_t l)
 {
@@ -36,10 +36,17 @@ static esp_err_t wm_save(const synced_watermark_t *w)
     s_wm = *w; s_wm_present = true;
     return ESP_OK;
 }
-static esp_err_t flush_cb(const sensor_record_t *r, size_t n)
+static esp_err_t flush_cb(const sensor_record_t *r, size_t n, size_t *out)
 {
     (void)r;
+    *out = 0U;
+    if (s_flush_partial > 0U && s_flush_partial < n) {
+        *out = s_flush_partial;
+        s_flushed = s_flush_partial;
+        return ESP_FAIL; /* G-04 部分成功 */
+    }
     if (!s_flush_ok) return ESP_FAIL;
+    *out = n;
     s_flushed = n;
     return ESP_OK;
 }
@@ -48,7 +55,7 @@ static void reset_all(void)
     memset(s_mock, 0xFF, sizeof(s_mock));
     s_page_violated = false;
     memset(&s_wm, 0, sizeof(s_wm));
-    s_wm_present = false; s_flush_ok = false; s_flushed = 0;
+    s_wm_present = false; s_flush_ok = false; s_flushed = 0; s_flush_partial = 0;
     eeprom_bb_set_watermark_store(wm_load, wm_save);
     eeprom_bb_register_flush_cb(flush_cb);
     eeprom_bb_set_warn_pct(90U);
@@ -129,4 +136,25 @@ TEST_CASE("eeprom G-03: corrupt repair/skip, flush watermark, legacy", "[eeprom_
     TEST_ASSERT_EQUAL_UINT32(5U, s_flushed);
     TEST_ASSERT_EQUAL_UINT16(0U, eeprom_bb_get_unsynced_count());
     TEST_ASSERT_TRUE(s_wm.flushed_valid);
+}
+
+TEST_CASE("eeprom G-04: partial flush advances watermark prefix only",
+          "[eeprom_blackbox]")
+{
+    reset_all();
+    for (uint16_t i = 0; i < 5U; i++) push_seq(i);
+    s_flush_partial = 2U; /* 第一組落盤、第二組失敗 */
+    TEST_ASSERT_EQUAL(ESP_FAIL, eeprom_bb_try_flush());
+    TEST_ASSERT_EQUAL_UINT16(3U, eeprom_bb_get_unsynced_count());
+    TEST_ASSERT_TRUE(s_wm.flushed_valid);
+    TEST_ASSERT_EQUAL_UINT16(1U, s_wm.last_flushed_seq);
+    sensor_record_t out;
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_read_records(0U, &out, 1U));
+    TEST_ASSERT_EQUAL_UINT16(2U, out.seq_id); /* 重試只送剩餘 */
+    s_flush_partial = 0U;
+    s_flush_ok = true;
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_try_flush());
+    TEST_ASSERT_EQUAL_UINT32(3U, s_flushed);
+    TEST_ASSERT_EQUAL_UINT16(0U, eeprom_bb_get_unsynced_count());
+    TEST_ASSERT_EQUAL_UINT16(4U, s_wm.last_flushed_seq);
 }

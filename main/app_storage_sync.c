@@ -14,9 +14,7 @@
 #include "oled_ui.h"
 #include "net_manager.h"
 
-static const char *TAG = "app_storage";
 
-#define SD_LOW_WARN_DEFAULT_MB  100U
 #define SD_FULL_LIMIT_MB        20U
 
 static SemaphoreHandle_t s_snap_mutex      = NULL;
@@ -36,14 +34,16 @@ void app_storage_init_bridge(void)
     }
 }
 
-static void refresh_alert_flags(uint8_t eeprom_flags)
+void app_storage_refresh_alert_flags(uint8_t eeprom_flags)
 {
     uint8_t flags = eeprom_flags;
     if (sd_media_is_mounted()) {
+        sys_config_t cfg;
+        net_manager_get_config_copy(&cfg);
         uint32_t free_mb = sd_media_get_free_mb();
         if (free_mb < SD_FULL_LIMIT_MB) {
             flags |= (STORAGE_ALERT_SD_LOW | STORAGE_ALERT_SD_FULL);
-        } else if (free_mb < SD_LOW_WARN_DEFAULT_MB) {
+        } else if (free_mb < cfg.sd_warn_free_mb) {
             flags |= STORAGE_ALERT_SD_LOW;
         }
     }
@@ -85,7 +85,7 @@ esp_err_t app_storage_on_offline_record(const sensor_record_t *rec, void *ctx)
 
     uint8_t ee_flags = STORAGE_ALERT_NONE;
     esp_err_t err = eeprom_bb_push_record(rec, &ee_flags);
-    refresh_alert_flags(ee_flags);
+    app_storage_refresh_alert_flags(ee_flags);
     return err;
 }
 
@@ -102,33 +102,6 @@ void app_storage_get_status(uint16_t *out_eeprom_cnt, bool *out_sd_mounted,
     if (out_sd_free_mb != NULL) {
         *out_sd_free_mb = sd_media_is_mounted() ? sd_media_get_free_mb() : 0U;
     }
-}
-
-/* flush callback：回 ESP_OK 前 SD 必須已落盤驗證（sd_media 內部 fsync；
- * read-back verify 與跨日分檔見 G-04）。成功後模組更新 flushed watermark。 */
-esp_err_t app_storage_eeprom_flush_to_sd(const sensor_record_t *records, size_t count)
-{
-    if (records == NULL || count == 0U) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (!sd_media_is_mounted()) {
-        ESP_LOGE(TAG, "EEPROM 滿載轉存失敗：SD 卡未掛載");
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    uint32_t free_mb = sd_media_get_free_mb();
-    if (free_mb < SD_FULL_LIMIT_MB) {
-        refresh_alert_flags(STORAGE_ALERT_EEPROM_80);
-        ESP_LOGE(TAG, "SD 卡剩餘空間不足 %uMB，禁止寫入以保護檔案系統", SD_FULL_LIMIT_MB);
-        return ESP_ERR_NO_MEM;
-    }
-
-    uint32_t date_ymd = sensor_hub_get_date_yyyymmdd(records[0].timestamp);
-    esp_err_t err = sd_media_append_offline_records(date_ymd, records, count);
-    if (err == ESP_OK) {
-        refresh_alert_flags(STORAGE_ALERT_NONE);
-    }
-    return err;
 }
 
 /* G-03: peek 未同步最舊批次；ACK 後只推進 synced watermark，
@@ -167,7 +140,7 @@ static esp_err_t eeprom_sync_ack_batch(size_t count, void *ctx)
     if (err == ESP_OK) {
         s_ee_peek_count = 0U;
         if (eeprom_bb_get_unsynced_count() == 0U)
-            refresh_alert_flags(STORAGE_ALERT_NONE);
+            app_storage_refresh_alert_flags(STORAGE_ALERT_NONE);
     }
     return err;
 }
@@ -178,7 +151,7 @@ static void app_eeprom_warn_cb(uint16_t unsynced, bool full, bool legacy_pending
     uint8_t flags = STORAGE_ALERT_EEPROM_WARN;
     if (full) flags |= STORAGE_ALERT_EEPROM_FULL;
     if (legacy_pending) flags |= STORAGE_ALERT_EEPROM_LEGACY;
-    refresh_alert_flags(flags);
+    app_storage_refresh_alert_flags(flags);
 }
 
 void app_storage_register_sync_sources(void)

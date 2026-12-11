@@ -53,12 +53,21 @@ static esp_err_t try_flush_locked(void)
         err = eeprom_io_read_bytes(
             (uint16_t)(s_eeprom_ctx.queue[i] * EEPROM_RECORD_SIZE),
             (uint8_t *)&buf[i], sizeof(sensor_record_t));
-    if (err == ESP_OK) err = s_eeprom_ctx.flush_cb(buf, count);
-    if (err == ESP_OK) {
-        /* SD 落盤驗證成功後才更新 flushed watermark（失敗保留未同步） */
-        uint16_t last = s_eeprom_ctx.queue[count - 1U];
-        err = eeprom_wm_mark_locked(false, s_eeprom_ctx.slot_epoch[last],
-                                    s_eeprom_ctx.slot_seq[last]);
+    size_t flushed = 0U;
+    if (err == ESP_OK) err = s_eeprom_ctx.flush_cb(buf, count, &flushed);
+    if (flushed > count) flushed = count;
+    if (err == ESP_OK && flushed < count) err = ESP_FAIL; /* 宣稱成功卻未全落盤 */
+    if (flushed > 0U) {
+        /* G-04: 部分成功也推進 watermark 至已落盤前綴，失敗組別保留
+         * 未同步；重試只送剩餘，不重複 append 已成功組別。watermark
+         * 持久化失敗則保留未同步，靠 SD 檔尾去重避免重複（G-05）。 */
+        uint16_t last = s_eeprom_ctx.queue[flushed - 1U];
+        esp_err_t wm_err = eeprom_wm_mark_locked(
+            false, s_eeprom_ctx.slot_epoch[last], s_eeprom_ctx.slot_seq[last]);
+        if (wm_err != ESP_OK && err == ESP_OK) err = wm_err;
+        if (flushed < count)
+            ESP_LOGW(TAG, "partial flush: %u/%u records on SD, rest retained",
+                     (unsigned)flushed, (unsigned)count);
     }
     free(buf);
     if (err == ESP_OK && eeprom_legacy_migratable_locked())
