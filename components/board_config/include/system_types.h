@@ -102,6 +102,16 @@ void sensor_cache_copy_snapshot(const sensor_live_cache_t *src, sensor_live_cach
 #define SYS_CONFIG_DEFAULT_EEPROM_WARN_PCT  90U
 #define SYS_CONFIG_DEFAULT_VOLUME           70U
 #define SYS_CONFIG_DEFAULT_REC_MAX_MIN      10U
+#define SYS_CONFIG_VERSION                  2U
+#define SYS_CONFIG_LEGACY_V1_SIZE           326U
+#define SYS_CLOUD_TOKEN_MAX_LEN             127U
+#define SYS_CONFIG_DEFAULT_VOC_WARN         250U
+#define SYS_CONFIG_DEFAULT_NOX_WARN         100U
+#define SYS_CONFIG_DEFAULT_WARN_COOLDOWN_MIN 10U
+#define SGP41_WARN_HYSTERESIS_PCT           10U
+#define SYS_CONFIG_DEFAULT_SD_WARN_FREE_MB  100U
+#define SYS_CONFIG_SD_WARN_FREE_MB_MIN      50U
+#define SYS_CONFIG_SD_WARN_FREE_MB_MAX      1000U
 
 typedef enum {
     SD_SYNC_ACTION_DELETE = 0, // 策略 A：同步後刪除
@@ -110,40 +120,72 @@ typedef enum {
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;                  // 0x585A494F ("XZIO")
+    uint16_t config_version;         // G-01: 目前版本 SYS_CONFIG_VERSION (2)
+    uint8_t  wifi_enabled;           // Wi-Fi 開關單一真相 (預設 1)
+    uint8_t  reserved0;
     char     wifi_ssid[32];          // Wi-Fi SSID
     char     wifi_pass[64];          // Wi-Fi 密碼
-    char     server_url[128];        // 小智伺服器 URL
+    char     server_url[128];        // API Base URL（Web 可更換；端點見 G-06A）
+    char     cloud_token[128];       // Cloud Token（最多 127 字元；Web 只顯示遮罩）
     char     ntp_server[64];         // NTP 伺服器 (預設 "time.stdtime.gov.tw")
     int8_t   timezone_offset;        // 時區 (預設 +8)
     uint16_t sht41_interval_sec;     // SHT41 週期 (預設 10s)
-    uint16_t sgp41_interval_sec;     // SGP41 週期 (預設 1s)
+    uint16_t sgp41_interval_sec;     // SGP41 固定 1s（Web readonly，後端強制 1）
     uint16_t gy30_interval_sec;      // GY-30 週期 (預設 30s)
     uint16_t log_interval_sec;       // 日誌歸檔週期 (預設 60s)
     uint8_t  eeprom_warn_pct;        // EEPROM 滿載門檻 (預設 90)
     uint8_t  sd_sync_action;         // SD 留存策略 (預設 SD_SYNC_ACTION_KEEP)
-    uint8_t  system_volume;          // 音量 (0~100%, 預設 70%)
+    uint8_t  system_volume;          // 音量單一真相 (0~100%, 預設 70%)
     uint16_t record_max_minutes;     // 錄音單次上限 (預設 10 分鐘)
     uint8_t  auto_dimming_en;        // 自動調光開關 (預設 1)
-    uint8_t  cloud_enabled;          // 雲端連線開關 (預設 1)
-    union {
-        uint8_t reserved[14];        // 保留對齊
-        struct __attribute__((packed)) {
-            uint16_t sample_interval_sec; // 相容舊版欄位（將於 Phase 2/5 移除）
-            uint8_t  psram_window_hours;  // 相容舊版欄位（將於 Phase 2/5 移除）
-            uint16_t sd_warn_free_mb;     // 相容舊版欄位（將於 Phase 2/5 移除）
-            uint16_t record_count;        // 相容舊版欄位（將於 Phase 2/5 移除）
-            uint8_t  reserved_tail[7];
-        };
-    };
-    uint32_t crc32;                  // 配置校驗碼
-} sys_config_t; // 固定 326 Bytes
+    uint8_t  cloud_enabled;          // 雲端開關單一真相 (預設 1)
+    uint16_t sgp41_voc_warn;         // VOC 警告門檻 (預設 250)
+    uint16_t sgp41_nox_warn;         // NOx 警告門檻 (預設 100)
+    uint8_t  sgp41_warn_sound_en;    // 警示音開關 (預設 1)
+    uint16_t sgp41_warn_cooldown_min;// 警示音冷卻分鐘 (預設 10)
+    uint16_t sd_warn_free_mb;        // SD 剩餘警告 MB (預設 100, 範圍 50~1000)
+    uint16_t sample_interval_sec;    // 相容舊 Web 欄位；儲存時與 sht41 同步
+    uint8_t  psram_window_hours;     // 相容舊 Web 欄位 (預設 24)
+    uint8_t  reserved[8];
+    uint32_t crc32;                  // 配置校驗碼（尾部）
+} sys_config_t; // G-01 v2 固定 464 Bytes
+
+/* 舊版 (v1, 無版本欄位) NVS/EEPROM blob 佈局，僅供遷移解析，禁止當新結構使用。 */
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    char     wifi_ssid[32];
+    char     wifi_pass[64];
+    char     server_url[128];
+    char     ntp_server[64];
+    int8_t   timezone_offset;
+    uint16_t sht41_interval_sec;
+    uint16_t sgp41_interval_sec;
+    uint16_t gy30_interval_sec;
+    uint16_t log_interval_sec;
+    uint8_t  eeprom_warn_pct;
+    uint8_t  sd_sync_action;
+    uint8_t  system_volume;
+    uint16_t record_max_minutes;
+    uint8_t  auto_dimming_en;
+    uint8_t  cloud_enabled;
+    uint16_t sample_interval_sec;
+    uint8_t  psram_window_hours;
+    uint16_t sd_warn_free_mb;
+    uint16_t record_count;
+    uint8_t  reserved_tail[7];
+    uint32_t crc32;
+} sys_config_legacy_v1_t;
 
 #ifdef __cplusplus
-static_assert(sizeof(sys_config_t) == 326, "sys_config_t must be exactly 326 bytes");
+static_assert(sizeof(sys_config_t) == 464, "sys_config_t v2 must be exactly 464 bytes");
+static_assert(sizeof(sys_config_legacy_v1_t) == SYS_CONFIG_LEGACY_V1_SIZE,
+              "legacy v1 config must be exactly 326 bytes");
 static_assert(offsetof(sys_config_t, crc32) == sizeof(sys_config_t) - sizeof(uint32_t),
               "crc32 must be at tail of sys_config_t");
 #else
-_Static_assert(sizeof(sys_config_t) == 326, "sys_config_t must be exactly 326 bytes");
+_Static_assert(sizeof(sys_config_t) == 464, "sys_config_t v2 must be exactly 464 bytes");
+_Static_assert(sizeof(sys_config_legacy_v1_t) == SYS_CONFIG_LEGACY_V1_SIZE,
+               "legacy v1 config must be exactly 326 bytes");
 _Static_assert(offsetof(sys_config_t, crc32) == sizeof(sys_config_t) - sizeof(uint32_t),
                "crc32 must be at tail of sys_config_t");
 #endif
@@ -152,6 +194,11 @@ _Static_assert(offsetof(sys_config_t, crc32) == sizeof(sys_config_t) - sizeof(ui
  * @brief Populate sys_config_t with factory defaults and compute trailing IEEE 802.3 CRC32.
  */
 void sys_config_load_defaults(sys_config_t *cfg);
+/* 強制 SGP41=1s、夾限合法範圍、確保字串 NUL 結尾並重算 CRC。 */
+void sys_config_sanitize(sys_config_t *cfg);
+bool sys_config_is_valid(const sys_config_t *cfg);
+/* 解析舊 v1 blob 並遷移；長度/magic/CRC 不符回傳 false，out 不被當半套設定使用。 */
+bool sys_config_migrate_legacy_v1(const void *blob, size_t blob_len, sys_config_t *out);
 
 typedef struct {
     float temp_avg, temp_min, temp_max;

@@ -20,9 +20,11 @@ typedef esp_err_t (*eeprom_overflow_flush_cb)(const sensor_record_t *records, si
 esp_err_t eeprom_bb_init(eeprom_io_write_fn custom_wr, eeprom_io_read_fn custom_rd);
 void      eeprom_bb_register_flush_cb(eeprom_overflow_flush_cb cb);
 
-// 分區 A：系統設定讀寫（首次開機無效自動載入預設值；絕不影響分區 B）
+// G-01 退場：設定單一真相為 NVS sys_config_t，以下 API 回傳 ESP_ERR_NOT_SUPPORTED
 esp_err_t eeprom_bb_load_config(sys_config_t *out_cfg);
 esp_err_t eeprom_bb_save_config(const sys_config_t *cfg);
+// 警告門檻由 sys_config_t.eeprom_warn_pct 注入（預設 90）
+void      eeprom_bb_set_warn_pct(uint8_t warn_pct);
 
 // 分區 B：感測黑盒子操作
 esp_err_t eeprom_bb_push_record(const sensor_record_t *rec, uint8_t *out_alert_flags);

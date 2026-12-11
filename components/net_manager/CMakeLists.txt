@@ -1,6 +1,9 @@
 idf_component_register(
     SRCS
         "net_manager.c"
+        "net_config_store.c"
+        "net_switch.c"
+        "net_button.c"
         "net_mode_ctrl.c"
         "web_config.c"
         "web_api.c"

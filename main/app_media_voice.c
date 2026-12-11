@@ -10,15 +10,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
-
 #include "board_bsp.h"
 #include "sd_media.h"
 #include "oled_ui.h"
 #include "audio_engine.h"
 #include "net_manager.h"
-
 static const char *TAG = "app_voice";
-
 #define SD_CACHE_DIR            "/sdcard/cache"
 #define SD_TTS_REPLY_MP3        "/sdcard/cache/reply.mp3"
 #define SD_TTS_REPLY_WAV        "/sdcard/cache/reply.wav"
@@ -27,14 +24,12 @@ static const char *TAG = "app_voice";
 #define SD_DEFAULT_MUSIC_WAV    "/sdcard/music/daoxiang.wav"
 #define SD_VOICE_MUTEX_WAIT_MS  1000U
 #define AUDIO_RX_SAMPLE_RATE_HZ 16000U
-
 static atomic_bool   s_is_muted         = false;
 static atomic_bool   s_is_music_playing = false;
 static atomic_bool   s_is_speaking      = false;
 static portMUX_TYPE  s_err_spinlock     = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t      s_err_seq          = 0U;
 static char          s_last_err[64]     = {0};
-
 static void record_async_error(const char *msg)
 {
     if (msg == NULL) {
@@ -47,13 +42,11 @@ static void record_async_error(const char *msg)
     taskEXIT_CRITICAL(&s_err_spinlock);
     ESP_LOGW(TAG, "非同步控制錯誤 (#%lu): %s", (unsigned long)s_err_seq, msg);
 }
-
 bool app_voice_is_audio_busy(void *ctx)
 {
     (void)ctx;
     return atomic_load(&s_is_music_playing) || atomic_load(&s_is_speaking);
 }
-
 esp_err_t app_voice_get_sys_status(sys_status_snapshot_t *out_status, void *ctx)
 {
     (void)ctx;
@@ -61,7 +54,6 @@ esp_err_t app_voice_get_sys_status(sys_status_snapshot_t *out_status, void *ctx)
         return ESP_ERR_INVALID_ARG;
     }
     memset(out_status, 0, sizeof(sys_status_snapshot_t));
-
     sensor_record_t rec = {0};
     env_stats_t stats = {0};
     if (app_storage_get_latest_snapshot(&rec, &stats)) {
@@ -75,25 +67,20 @@ esp_err_t app_voice_get_sys_status(sys_status_snapshot_t *out_status, void *ctx)
         out_status->lux = (rec.lux > 0xFFFFU) ? 0xFFFFU : (uint16_t)rec.lux;
         out_status->sensor_ts = rec.timestamp;
     }
-
     out_status->volume_pct       = audio_engine_adjust_volume(0);
     out_status->is_muted         = atomic_load(&s_is_muted);
     out_status->is_music_playing = atomic_load(&s_is_music_playing);
     out_status->is_audio_busy    = app_voice_is_audio_busy(NULL);
-
     taskENTER_CRITICAL(&s_err_spinlock);
     out_status->err_seq = s_err_seq;
     memcpy(out_status->last_err, s_last_err, sizeof(out_status->last_err));
     taskEXIT_CRITICAL(&s_err_spinlock);
-
     return ESP_OK;
 }
-
 esp_err_t app_voice_exec_ctrl_cmd(ctrl_cmd_id_t cmd, void *ctx)
 {
     (void)ctx;
     voice_cmd_id_t mapped = VOICE_CMD_NONE;
-
     switch (cmd) {
         case CTRL_CMD_VOL_UP:
             mapped = VOICE_CMD_VOL_UP;
@@ -115,17 +102,14 @@ esp_err_t app_voice_exec_ctrl_cmd(ctrl_cmd_id_t cmd, void *ctx)
         default:
             return ESP_ERR_INVALID_ARG;
     }
-
     audio_engine_inject_cmd(mapped);
     return ESP_OK;
 }
-
 void app_voice_on_audio_event(audio_event_t event, size_t pcm_bytes)
 {
     if (event != AUDIO_EVENT_SPEECH_END || pcm_bytes == 0U) {
         return;
     }
-
     const int16_t *pcm_ptr = NULL;
     size_t actual_bytes = 0U;
     if (audio_engine_get_recorded_pcm(&pcm_ptr, &actual_bytes) == ESP_OK &&
@@ -137,7 +121,6 @@ void app_voice_on_audio_event(audio_event_t event, size_t pcm_bytes)
         }
     }
 }
-
 esp_err_t app_voice_on_tts_ready(const uint8_t *audio_data, size_t audio_len,
                                  const char *content_type, void *ctx)
 {
@@ -149,39 +132,32 @@ esp_err_t app_voice_on_tts_ready(const uint8_t *audio_data, size_t audio_len,
         record_async_error("SD 卡未掛載，無法暫存雲端語音");
         return ESP_ERR_INVALID_STATE;
     }
-
     bool is_wav = (content_type != NULL && strstr(content_type, "wav") != NULL);
     const char *target_path = is_wav ? SD_TTS_REPLY_WAV : SD_TTS_REPLY_MP3;
-
     SemaphoreHandle_t sd_mtx = board_get_sd_mutex();
     if (sd_mtx == NULL ||
         xSemaphoreTake(sd_mtx, pdMS_TO_TICKS(SD_VOICE_MUTEX_WAIT_MS)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
-
     struct stat st;
     if (stat(SD_CACHE_DIR, &st) != 0) {
         (void)mkdir(SD_CACHE_DIR, 0775);
     }
-
     FILE *fp = fopen(target_path, "wb");
     if (fp == NULL) {
         xSemaphoreGive(sd_mtx);
         record_async_error("開啟 TTS 暫存檔失敗");
         return ESP_FAIL;
     }
-
     size_t written = fwrite(audio_data, 1U, audio_len, fp);
     (void)fflush(fp);
     (void)fsync(fileno(fp));
     fclose(fp);
     xSemaphoreGive(sd_mtx);
-
     if (written != audio_len) {
         record_async_error("寫入 TTS 暫存檔不完整");
         return ESP_FAIL;
     }
-
     atomic_store(&s_is_music_playing, false);
     atomic_store(&s_is_speaking, true);
     esp_err_t err = audio_engine_play_file(target_path);
@@ -298,11 +274,11 @@ void app_voice_on_command(voice_cmd_id_t cmd)
         }
 
         case VOICE_CMD_VOL_UP:
-            (void)audio_engine_adjust_volume(10);
+            (void)net_manager_set_system_volume(audio_engine_adjust_volume(10));
             break;
 
         case VOICE_CMD_VOL_DOWN:
-            (void)audio_engine_adjust_volume(-10);
+            (void)net_manager_set_system_volume(audio_engine_adjust_volume(-10));
             break;
 
         case VOICE_CMD_MUTE: {

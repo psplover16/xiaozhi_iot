@@ -60,6 +60,20 @@ TEST_CASE("sys_config_t defaults test", "[board_bsp][phase0]")
     TEST_ASSERT_EQUAL_UINT16(10U, cfg.record_max_minutes);
     TEST_ASSERT_EQUAL_UINT8(1U, cfg.auto_dimming_en);
     TEST_ASSERT_EQUAL_UINT8(1U, cfg.cloud_enabled);
+    TEST_ASSERT_EQUAL_UINT16(SYS_CONFIG_VERSION, cfg.config_version);
+    TEST_ASSERT_EQUAL_UINT8(1U, cfg.wifi_enabled);
+    TEST_ASSERT_EQUAL_STRING("", cfg.cloud_token);
+    TEST_ASSERT_EQUAL_UINT16(250U, cfg.sgp41_voc_warn);
+    TEST_ASSERT_EQUAL_UINT16(100U, cfg.sgp41_nox_warn);
+    TEST_ASSERT_EQUAL_UINT8(1U, cfg.sgp41_warn_sound_en);
+    TEST_ASSERT_EQUAL_UINT16(10U, cfg.sgp41_warn_cooldown_min);
+    TEST_ASSERT_EQUAL_UINT16(100U, cfg.sd_warn_free_mb);
+    TEST_ASSERT_TRUE(sys_config_is_valid(&cfg));
+    cfg.sgp41_interval_sec = 99U;
+    cfg.sd_warn_free_mb = 1U;
+    sys_config_sanitize(&cfg);
+    TEST_ASSERT_EQUAL_UINT16(1U, cfg.sgp41_interval_sec);
+    TEST_ASSERT_EQUAL_UINT16(50U, cfg.sd_warn_free_mb);
 
     // 驗證 ESP-ROM CRC32 與 BSP IEEE 802.3 CRC32 完全一致
     uint32_t expected_crc = board_calc_crc32((const uint8_t *)&cfg, offsetof(sys_config_t, crc32));
@@ -123,4 +137,29 @@ TEST_CASE("sensor_live_cache_t snapshot copy and timeout fallback", "[board_bsp]
     TEST_ASSERT_EQUAL_UINT16(110U, dst.current_voc);
     xSemaphoreGive(mtx);
     vSemaphoreDelete(mtx);
+}
+
+TEST_CASE("sys_config legacy v1 migration test", "[board_bsp][phase0][g01]")
+{
+    sys_config_legacy_v1_t old;
+    memset(&old, 0, sizeof(old));
+    old.magic = SYS_CONFIG_MAGIC;
+    strncpy(old.wifi_ssid, "LabAP", sizeof(old.wifi_ssid) - 1U);
+    strncpy(old.server_url, "https://example.com", sizeof(old.server_url) - 1U);
+    old.sht41_interval_sec = 10U;
+    old.eeprom_warn_pct = 90U;
+    old.system_volume = 70U;
+    old.cloud_enabled = 1U;
+    old.sd_warn_free_mb = 100U;
+    old.crc32 = board_calc_crc32((const uint8_t *)&old,
+                                 offsetof(sys_config_legacy_v1_t, crc32));
+    sys_config_t cfg;
+    TEST_ASSERT_TRUE(sys_config_migrate_legacy_v1(&old, sizeof(old), &cfg));
+    TEST_ASSERT_EQUAL_STRING("LabAP", cfg.wifi_ssid);
+    TEST_ASSERT_EQUAL_STRING("https://example.com", cfg.server_url);
+    TEST_ASSERT_EQUAL_UINT16(SYS_CONFIG_VERSION, cfg.config_version);
+    TEST_ASSERT_TRUE(sys_config_is_valid(&cfg));
+    old.crc32 ^= 1U;
+    TEST_ASSERT_FALSE(sys_config_migrate_legacy_v1(&old, sizeof(old), &cfg));
+    TEST_ASSERT_FALSE(sys_config_migrate_legacy_v1(&old, 10U, &cfg));
 }

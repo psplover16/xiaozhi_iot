@@ -9,6 +9,15 @@ extern "C" {
 /* net_manager.c 內部共享狀態與 Hook 轉發介面 */
 void      net_mgr_get_config_copy(sys_config_t *out_cfg);
 esp_err_t net_mgr_save_config(const sys_config_t *new_cfg);
+void      net_config_store_init(void);
+esp_err_t net_mgr_update_switches(bool wifi_enabled, bool cloud_enabled);
+void      net_switch_init_from_config(void);
+void      net_switch_sync_from_config(void);
+void      net_switch_persist_poll(void);
+bool      net_switch_wifi(void);
+bool      net_switch_cloud(void);
+void      net_mode_ctrl_on_wifi_switch(bool prev, bool enabled);
+void      net_mode_ctrl_on_cloud_switch(bool prev, bool enabled);
 bool      net_mgr_is_sta_connected(void);
 void      net_mgr_set_sta_connected(bool connected, const char *ip_str);
 void      net_mgr_query_storage_status(uint16_t *out_eeprom_cnt,
@@ -25,9 +34,10 @@ esp_err_t net_mgr_exec_ctrl_cmd(ctrl_cmd_id_t cmd);
 void      net_mgr_trigger_history_sync(void);
 esp_err_t net_mgr_http_upload_batch(const sensor_record_t *batch, size_t count);
 
-/* net_mode_ctrl.c 雙開關狀態機、1.5s 單一分界點按鍵、NVS 防抖與 mDNS 介面 */
+/* net_mode_ctrl.c / net_switch.c 開關狀態機（權威值在 sys_config_t）與 mDNS 介面 */
 void       net_mode_ctrl_init(bool force_ap_setup);
 void       net_mode_ctrl_poll(void);
+void       net_button_init(bool wait_boot_release);
 void       net_mode_ctrl_process_button(bool is_pressed, int64_t now_ms);
 void       net_mode_ctrl_force_ap_setup(void);
 void       net_mode_ctrl_on_sta_start(void);

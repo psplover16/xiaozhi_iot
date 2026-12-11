@@ -138,6 +138,12 @@ void app_main(void)
     net_manager_register_hooks(&net_hooks);
     app_storage_register_sync_sources();
     ESP_ERROR_CHECK(net_manager_init());
+    {
+        sys_config_t cfg;
+        net_manager_get_config_copy(&cfg);
+        (void)audio_engine_set_volume(cfg.system_volume);
+        eeprom_bb_set_warn_pct(cfg.eeprom_warn_pct);
+    }
 
     /* 7. 啟動 Core 1 即時任務與離線語音識別橋接器 */
     ESP_ERROR_CHECK_WITHOUT_ABORT(sensor_hub_start_task());

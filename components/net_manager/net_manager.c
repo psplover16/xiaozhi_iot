@@ -8,7 +8,6 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
-#include "nvs.h"
 #include "esp_wifi.h"
 #include "esp_netif.h"
 #include "esp_event.h"
@@ -17,8 +16,6 @@
 
 static const char *TAG = "net_manager";
 
-#define NVS_NAMESPACE_CFG       "xiaozhi_cfg"
-#define NVS_KEY_SYS_CFG         "sys_cfg"
 #define SYNC_RETRY_INTERVAL_MS  10000U
 #define BTN_POLL_INTERVAL_MS    20U
 #define LIVE_QUEUE_LEN          32U
@@ -29,92 +26,11 @@ static QueueHandle_t        s_live_rec_queue    = NULL;
 static TaskHandle_t         s_net_task          = NULL;
 static net_manager_hooks_t  s_hooks             = {0};
 
-static sys_config_t         s_cfg;
 static volatile bool        s_sta_has_ip        = false;
 static volatile bool        s_need_got_ip_cb    = false;
 static volatile bool        s_need_history_sync = false;
 static TickType_t           s_last_sync_tick    = 0;
 static bool                 s_initialized       = false;
-
-static void load_default_config(sys_config_t *cfg)
-{
-    memset(cfg, 0, sizeof(sys_config_t));
-    cfg->magic               = SYS_CONFIG_MAGIC;
-    cfg->sample_interval_sec = 30U;
-    cfg->psram_window_hours  = 1U;
-    cfg->eeprom_warn_pct     = 80U;
-    cfg->sd_warn_free_mb     = 100U;
-    cfg->crc32 = board_calc_crc32((const uint8_t *)cfg, offsetof(sys_config_t, crc32));
-}
-
-esp_err_t net_mgr_save_config(const sys_config_t *new_cfg)
-{
-    if (new_cfg == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    sys_config_t tmp;
-    memcpy(&tmp, new_cfg, sizeof(sys_config_t));
-    tmp.magic = SYS_CONFIG_MAGIC;
-    tmp.crc32 = board_calc_crc32((const uint8_t *)&tmp, offsetof(sys_config_t, crc32));
-
-    nvs_handle_t nvs;
-    esp_err_t err = nvs_open(NVS_NAMESPACE_CFG, NVS_READWRITE, &nvs);
-    if (err != ESP_OK) {
-        return err;
-    }
-    err = nvs_set_blob(nvs, NVS_KEY_SYS_CFG, &tmp, sizeof(sys_config_t));
-    if (err == ESP_OK) {
-        err = nvs_commit(nvs);
-    }
-    nvs_close(nvs);
-
-    if (err == ESP_OK && s_net_mutex != NULL) {
-        xSemaphoreTake(s_net_mutex, portMAX_DELAY);
-        memcpy(&s_cfg, &tmp, sizeof(sys_config_t));
-        xSemaphoreGive(s_net_mutex);
-    }
-    return err;
-}
-
-static void load_config_from_nvs(void)
-{
-    sys_config_t loaded;
-    size_t len = sizeof(sys_config_t);
-    bool valid = false;
-
-    nvs_handle_t nvs;
-    if (nvs_open(NVS_NAMESPACE_CFG, NVS_READONLY, &nvs) == ESP_OK) {
-        if (nvs_get_blob(nvs, NVS_KEY_SYS_CFG, &loaded, &len) == ESP_OK &&
-            len == sizeof(sys_config_t) &&
-            loaded.magic == SYS_CONFIG_MAGIC &&
-            board_calc_crc32((const uint8_t *)&loaded,
-                             offsetof(sys_config_t, crc32)) == loaded.crc32) {
-            valid = true;
-        }
-        nvs_close(nvs);
-    }
-
-    if (valid) {
-        memcpy(&s_cfg, &loaded, sizeof(sys_config_t));
-    } else {
-        load_default_config(&s_cfg);
-        (void)net_mgr_save_config(&s_cfg);
-    }
-}
-
-void net_mgr_get_config_copy(sys_config_t *out_cfg)
-{
-    if (out_cfg == NULL) {
-        return;
-    }
-    if (s_net_mutex != NULL) {
-        xSemaphoreTake(s_net_mutex, portMAX_DELAY);
-        memcpy(out_cfg, &s_cfg, sizeof(sys_config_t));
-        xSemaphoreGive(s_net_mutex);
-    } else {
-        memcpy(out_cfg, &s_cfg, sizeof(sys_config_t));
-    }
-}
 
 bool net_mgr_is_sta_connected(void)
 {
@@ -315,7 +231,7 @@ esp_err_t net_manager_init(void)
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                &wifi_event_handler, NULL));
 
-    load_config_from_nvs();
+    net_config_store_init();
     net_mode_ctrl_init(board_btn_is_pressed());
 
     err = voice_cloud_init();

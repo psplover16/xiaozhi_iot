@@ -89,6 +89,10 @@ bool              net_manager_is_wifi_enabled(void);
 wifi_conn_state_t net_manager_get_wifi_state(void);
 void              net_manager_set_cloud_enabled(bool enabled);
 bool              net_manager_is_cloud_enabled(void);
+/* 音量單一真相：sys_config_t.system_volume (NVS)，預設 70 */
+void              net_manager_get_config_copy(sys_config_t *out_cfg);
+esp_err_t         net_manager_set_system_volume(uint8_t percent);
+uint8_t           net_manager_get_system_volume(void);
 void              net_manager_format_ip_display(const char *ip_str, bool cloud_en,
                                                 char *out_buf, size_t out_len);
 

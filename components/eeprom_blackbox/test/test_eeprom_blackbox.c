@@ -72,37 +72,23 @@ static esp_err_t mock_overflow_flush_cb(const sensor_record_t *records, size_t c
     return ESP_OK;
 }
 
-TEST_CASE("eeprom_blackbox: 64-byte page boundary & power-loss config recovery", "[eeprom_blackbox]")
+TEST_CASE("eeprom_blackbox: state recovery, config retired to NVS (G-01)", "[eeprom_blackbox]")
 {
     reset_mock_eeprom();
-
-    // 1. 首次開機全 0xFF，應自動載入預設設定且完全不跨越 64-Byte 頁邊界
     TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_init(mock_eeprom_write, mock_eeprom_read));
     TEST_ASSERT_FALSE(s_page_wrap_violated);
     TEST_ASSERT_EQUAL_UINT16(0U, eeprom_bb_get_record_count());
-
     sys_config_t cfg;
-    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_load_config(&cfg));
-    TEST_ASSERT_EQUAL_UINT32(SYS_CONFIG_MAGIC, cfg.magic);
-    TEST_ASSERT_EQUAL_UINT16(10U, cfg.sample_interval_sec);
-    TEST_ASSERT_EQUAL_UINT8(80U, cfg.eeprom_warn_pct);
-
-    // 2. 寫入自訂 Wi-Fi 設定（240 Bytes 橫跨 4 個 64-Byte 頁）
-    strncpy(cfg.wifi_ssid, "Xiaozhi_Lab_AP", sizeof(cfg.wifi_ssid) - 1U);
-    strncpy(cfg.server_url, "http://192.168.1.100:8080/api", sizeof(cfg.server_url) - 1U);
-    cfg.sample_interval_sec = 30U;
-    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_save_config(&cfg));
-    TEST_ASSERT_FALSE(s_page_wrap_violated);
-
-    // 3. 寫入 10 筆感測紀錄（160 Bytes 橫跨 0x0400、0x0440、0x0480 多個頁邊界）
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, eeprom_bb_load_config(&cfg));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, eeprom_bb_save_config(&cfg));
     for (uint16_t i = 0U; i < 10U; i++) {
         sensor_record_t rec = {
-            .timestamp    = 1700000000U + i * 30U,
-            .temperature  = (int16_t)(245 + i),
-            .humidity     = (uint16_t)(600U + i),
-            .lux          = 350U + i * 10U,
-            .status_flags = REC_FLAG_DHT22_VALID | REC_FLAG_GY30_VALID | REC_FLAG_RTC_VALID,
-            .crc16        = 0U,
+            .timestamp = 1700000000U + i * 30U,
+            .temperature = (int16_t)(245 + i),
+            .humidity = (uint16_t)(600U + i),
+            .lux = 350U + i * 10U,
+            .status_flags = REC_FLAG_SHT41_VALID | REC_FLAG_GY30_VALID | REC_FLAG_RTC_SYNCED,
+            .crc16 = 0U,
         };
         uint8_t alert = STORAGE_ALERT_NONE;
         TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_push_record(&rec, &alert));
@@ -110,18 +96,10 @@ TEST_CASE("eeprom_blackbox: 64-byte page boundary & power-loss config recovery",
     }
     TEST_ASSERT_FALSE(s_page_wrap_violated);
     TEST_ASSERT_EQUAL_UINT16(10U, eeprom_bb_get_record_count());
-
-    // 4. 模擬主設定區寫入瞬間斷電毀損（破壞 0x0000 前 16 Bytes），重新初始化應從備份區完整救回
+    /* 破壞主 state 區，應從備份 state 救回 record_count */
     memset(&s_mock_eeprom[EEPROM_CONFIG_ADDR], 0x00, 16U);
     TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_init(mock_eeprom_write, mock_eeprom_read));
-
-    sys_config_t recovered_cfg;
-    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_load_config(&recovered_cfg));
-    TEST_ASSERT_EQUAL_STRING("Xiaozhi_Lab_AP", recovered_cfg.wifi_ssid);
-    TEST_ASSERT_EQUAL_UINT16(30U, recovered_cfg.sample_interval_sec);
     TEST_ASSERT_EQUAL_UINT16(10U, eeprom_bb_get_record_count());
-
-    // 5. 讀回分區 B 紀錄驗證資料完整性與自動補算的 CRC16
     sensor_record_t read_buf[10];
     TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_read_records(0U, read_buf, 10U));
     TEST_ASSERT_EQUAL_UINT32(1700000000U, read_buf[0].timestamp);
