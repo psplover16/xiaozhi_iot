@@ -25,6 +25,7 @@ void      net_mgr_query_storage_status(uint16_t *out_eeprom_cnt,
                                        uint32_t *out_sd_free_mb);
 void      net_mgr_notify_mode(net_mode_t mode, const char *info);
 void      net_mgr_notify_got_ip(void);
+void      net_mgr_notify_config_saved(const sys_config_t *cfg);
 void      net_mgr_notify_play_file(const char *filepath);
 void      net_mgr_notify_tts_ready(const uint8_t *data, size_t len,
                                    const char *content_type);

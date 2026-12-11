@@ -69,6 +69,13 @@ void net_mgr_notify_got_ip(void)
     s_need_got_ip_cb = true;
 }
 
+void net_mgr_notify_config_saved(const sys_config_t *cfg)
+{
+    if (s_hooks.on_config_saved != NULL && cfg != NULL) {
+        s_hooks.on_config_saved(cfg, s_hooks.user_ctx);
+    }
+}
+
 void net_mgr_notify_play_file(const char *filepath)
 {
     if (s_hooks.on_play_audio_file != NULL && filepath != NULL) {

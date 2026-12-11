@@ -13,6 +13,9 @@ static size_t s_last_len;
 static synced_watermark_t s_wm;
 static bool s_wm_present, s_flush_ok;
 static size_t s_flushed, s_flush_partial; /* >0: 只落盤前綴並回失敗 */
+static uint32_t s_warn_calls, s_flush_calls;
+static void warn_cb(uint16_t u, bool full, bool legacy)
+{ (void)u; (void)full; (void)legacy; s_warn_calls++; }
 
 static esp_err_t mock_wr(uint16_t a, const uint8_t *d, size_t l)
 {
@@ -50,6 +53,7 @@ static esp_err_t wm_save(const synced_watermark_t *w)
 static esp_err_t flush_cb(const sensor_record_t *r, size_t n, size_t *out)
 {
     (void)r;
+    s_flush_calls++;
     *out = 0U;
     if (s_flush_partial > 0U && s_flush_partial < n) {
         *out = s_flush_partial;
@@ -67,10 +71,12 @@ static void reset_all(void)
     s_page_violated = false; s_shape_bad = false; s_write_count = 0;
     memset(&s_wm, 0, sizeof(s_wm));
     s_wm_present = false; s_flush_ok = false; s_flushed = 0; s_flush_partial = 0;
+    s_warn_calls = 0; s_flush_calls = 0;
     eeprom_bb_set_watermark_store(wm_load, wm_save);
     eeprom_bb_register_flush_cb(flush_cb);
-    eeprom_bb_set_warn_pct(90U);
+    eeprom_bb_register_warn_cb(warn_cb);
     TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_init(mock_wr, mock_rd));
+    eeprom_bb_set_warn_pct(90U); /* init 後套用，避免舊 ctx 水位誤觸轉存 */
 }
 static void push_seq(uint16_t seq)
 {
@@ -191,4 +197,34 @@ TEST_CASE("eeprom T-02-01: 32KB span, single 32B page writes, API aliases",
     uint16_t head = 0, total = 0;
     TEST_ASSERT_EQUAL(ESP_OK, eeprom_find_write_head(&head, &total));
     TEST_ASSERT_EQUAL_UINT16(1024U, total);
+}
+
+TEST_CASE("eeprom T-02-02: warn latch, pct re-eval, processed not counted",
+          "[eeprom_blackbox]")
+{
+    reset_all();
+    for (uint16_t i = 0; i < 920U; i++) push_seq(i);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_warn_calls); /* 920 未達 921 不誤報 */
+    push_seq(920U); /* 第 921 筆精確觸發：警告+轉存嘗試各一次 */
+    TEST_ASSERT_TRUE(eeprom_bb_is_warn_threshold_reached());
+    TEST_ASSERT_EQUAL_UINT32(1U, s_warn_calls);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_flush_calls);
+    push_seq(921U); /* latch：不重複警告/轉存（轉存失敗不 hammer SD） */
+    TEST_ASSERT_EQUAL_UINT32(1U, s_warn_calls);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_flush_calls);
+    eeprom_bb_set_warn_pct(95U); /* 門檻 972 > 水位 922：解除 latch */
+    TEST_ASSERT_FALSE(eeprom_bb_is_warn_threshold_reached());
+    eeprom_bb_set_warn_pct(90U); /* 門檻降回 921：立即警告+轉存 */
+    TEST_ASSERT_EQUAL_UINT32(2U, s_warn_calls);
+    TEST_ASSERT_EQUAL_UINT32(2U, s_flush_calls);
+    eeprom_bb_set_warn_pct(10U); /* 無效值保留原門檻 */
+    eeprom_bb_status_t st;
+    eeprom_bb_get_status(&st);
+    TEST_ASSERT_EQUAL_UINT16(921U, st.warn_threshold);
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_mark_synced(0U, 199U));
+    TEST_ASSERT_EQUAL_UINT16(722U, eeprom_bb_get_unsynced_count());
+    TEST_ASSERT_FALSE(eeprom_bb_is_warn_threshold_reached());
+    /* valid 仍 922 筆但已處理可回收，水位只計未同步 */
+    eeprom_bb_get_status(&st);
+    TEST_ASSERT_EQUAL_UINT16(922U, st.valid_count);
 }

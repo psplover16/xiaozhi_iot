@@ -56,6 +56,21 @@ static void on_net_mode_changed_cb(net_mode_t mode, const char *info, void *ctx)
     oled_ui_set_net_status(mode, info);
 }
 
+/* T-02-02: Web 修改 eeprom_warn_pct 後即時重評估水位告警（不必重開機），
+ * 並依新門檻刷新 OLED 告警旗標（門檻提高時清除 !90% 顯示）。 */
+static void on_config_saved_cb(const sys_config_t *cfg, void *ctx)
+{
+    (void)ctx;
+    if (cfg == NULL) return;
+    eeprom_bb_set_warn_pct(cfg->eeprom_warn_pct);
+    eeprom_bb_status_t st;
+    eeprom_bb_get_status(&st);
+    uint8_t flags = STORAGE_ALERT_NONE;
+    if (st.unsynced_count >= st.warn_threshold) flags |= STORAGE_ALERT_EEPROM_WARN;
+    if (st.legacy_pending) flags |= STORAGE_ALERT_EEPROM_LEGACY;
+    app_storage_refresh_alert_flags(flags);
+}
+
 static void print_boot_memory_report(void)
 {
     size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -192,6 +207,7 @@ void app_main(void)
         .is_audio_busy      = app_voice_is_audio_busy,
         .get_sys_status     = app_voice_get_sys_status,
         .exec_ctrl_cmd      = app_voice_exec_ctrl_cmd,
+        .on_config_saved    = on_config_saved_cb,
         .user_ctx           = NULL,
     };
     net_manager_register_hooks(&net_hooks);
@@ -201,7 +217,7 @@ void app_main(void)
         sys_config_t cfg;
         net_manager_get_config_copy(&cfg);
         (void)audio_engine_set_volume(cfg.system_volume);
-        eeprom_bb_set_warn_pct(cfg.eeprom_warn_pct);
+        on_config_saved_cb(&cfg, NULL); /* 套用 warn_pct 並重評估/刷新告警 */
         sensor_hub_set_intervals(cfg.sht41_interval_sec, cfg.gy30_interval_sec,
                                  cfg.log_interval_sec);
     }

@@ -231,6 +231,7 @@ void net_mode_ctrl_on_config_saved(const sys_config_t *cfg)
     /* cfg 已由 net_mgr_save_config 寫入 NVS；開關以 cfg 為單一真相同步快取，
        不再因 server_url 非空而自動改 cloud 開關。 */
     net_switch_sync_from_config();
+    net_mgr_notify_config_saved(cfg); /* eeprom_warn_pct 等即時生效 */
     if (cfg->wifi_ssid[0] != '\0' && cfg->wifi_enabled != 0U) {
         s_force_ap_setup = false;
         atomic_store(&s_wifi_dirty, true);

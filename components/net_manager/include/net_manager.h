@@ -75,6 +75,7 @@ typedef struct {
     bool      (*is_audio_busy)(void *ctx);
     esp_err_t (*get_sys_status)(sys_status_snapshot_t *out_status, void *ctx);
     esp_err_t (*exec_ctrl_cmd)(ctrl_cmd_id_t cmd, void *ctx);
+    void      (*on_config_saved)(const sys_config_t *cfg, void *ctx); /* Web 存檔後即時套用 */
     void *user_ctx;
 } net_manager_hooks_t;
 

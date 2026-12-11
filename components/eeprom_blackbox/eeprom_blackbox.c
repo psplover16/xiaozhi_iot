@@ -111,7 +111,26 @@ void eeprom_bb_register_flush_cb(eeprom_overflow_flush_cb cb)
 void eeprom_bb_register_warn_cb(eeprom_warn_cb cb) { s_eeprom_ctx.warn_cb = cb; }
 void eeprom_bb_set_warn_pct(uint8_t warn_pct)
 {
-    if (warn_pct >= 50U && warn_pct <= 99U) s_eeprom_ctx.warn_pct = warn_pct;
+    /* T-02-02: 水位=未同步（不可回收）筆數；已處理 slot 不計。
+     * 設定變更（開機套用 cfg／Web 修改）即時重評估：新門檻被現有
+     * 水位跨越時立即警告並嘗試轉存，不必等下一筆或重開機；門檻
+     * 提高至水位之上則解除 latch，之後再跨越會重新警告。 */
+    if (warn_pct < 50U || warn_pct > 99U) return; /* 無效值保留原設定 */
+    if (!eeprom_lock()) { /* init 前僅存值，scan 時依此判定 warn_active */
+        s_eeprom_ctx.warn_pct = warn_pct;
+        return;
+    }
+    s_eeprom_ctx.warn_pct = warn_pct;
+    if (s_eeprom_ctx.queue_count >= eeprom_warn_threshold()) {
+        if (!s_eeprom_ctx.warn_active) {
+            s_eeprom_ctx.warn_active = true;
+            notify_warn_locked(false);
+            (void)eeprom_try_flush_locked();
+        }
+    } else {
+        s_eeprom_ctx.warn_active = false;
+    }
+    eeprom_unlock();
 }
 void eeprom_bb_set_watermark_store(eeprom_wm_load_fn l, eeprom_wm_save_fn s)
 {
