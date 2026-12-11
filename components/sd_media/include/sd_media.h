@@ -26,7 +26,8 @@ esp_err_t sd_media_play_audio(const char *filepath);
 void      sd_media_stop_audio(void);
 bool      sd_media_is_playing(void);
 
-// 離線感測資料附加寫入（"ab" 模式 + fsync + CRC32 回讀驗證）
+// 離線感測資料附加寫入：G-05 raw 32B records，見 sd_media_logger.h
+// （sd_media_append_records 為正式 API，此為相容舊名）
 esp_err_t sd_media_append_offline_records(uint32_t date_yyyymmdd, const sensor_record_t *records, size_t count);
 
 #ifdef __cplusplus

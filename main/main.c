@@ -26,6 +26,7 @@
 #include "psram_cache.h"
 #include "eeprom_blackbox.h"
 #include "sd_media.h"
+#include "sd_media_logger.h"
 #include "env_sensors.h"
 #include "sensor_hub.h"
 #include "oled_ui.h"
@@ -97,14 +98,14 @@ static void boot_seq_continuation(void)
         for (uint16_t i = 0; i < n; i++) sensor_hub_seq_observe(&buf[i]);
         idx = (uint16_t)(idx + n); scanned += n;
     }
-    const char *dirs[] = {"/sdcard/logs", "/sdcard/sensor_offline"};
-    for (size_t d = 0; d < 2 && sd_media_is_mounted() && scanned < 65536U; d++) {
+    /* G-05: 單一目錄 /sdcard/logs raw records（舊目錄已於掛載時合併） */
+    const char *dirs[] = {SD_LOG_DIR};
+    for (size_t d = 0; d < 1 && sd_media_is_mounted() && scanned < 65536U; d++) {
         DIR *dir = opendir(dirs[d]);
         if (dir == NULL) continue;
         struct dirent *ent;
         while ((ent = readdir(dir)) != NULL && scanned < 65536U) {
-            size_t len = strlen(ent->d_name);
-            if (len < 4 || strcmp(ent->d_name + len - 4, ".bin") != 0) continue;
+            if (!sd_log_name_parse_bin(ent->d_name, NULL)) continue;
             char path[320];
             if (snprintf(path, sizeof(path), "%s/%s", dirs[d], ent->d_name) >= (int)sizeof(path)) continue;
             FILE *fp = fopen(path, "rb");
