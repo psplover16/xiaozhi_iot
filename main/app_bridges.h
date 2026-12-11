@@ -22,6 +22,10 @@ void      app_storage_get_status(uint16_t *out_eeprom_cnt, bool *out_sd_mounted,
                                  uint32_t *out_sd_free_mb, void *ctx);
 esp_err_t app_storage_eeprom_flush_to_sd(const sensor_record_t *records, size_t count);
 void      app_storage_register_sync_sources(void);
+void      app_storage_sd_reset(void);
+esp_err_t app_storage_sd_peek_batch(sensor_record_t *out_buf, size_t max_count,
+                                    size_t *out_count, void *ctx);
+esp_err_t app_storage_sd_ack_batch(size_t count, void *ctx);
 bool      app_storage_get_latest_snapshot(sensor_record_t *out_rec, env_stats_t *out_stats);
 
 /* ============================================================================

@@ -81,7 +81,8 @@ static void boot_seq_continuation(void)
         if (nvs_get_u32(nvs, "epoch", &epoch) == ESP_OK &&
             nvs_get_u16(nvs, "synced", &synced) == ESP_OK &&
             nvs_get_u16(nvs, "flushed", &flushed) == ESP_OK) {
-            wm.seq_epoch = epoch; wm.last_synced_seq = synced;
+            wm.seq_epoch = epoch; wm.synced_epoch = epoch; wm.flushed_epoch = epoch;
+            wm.synced_valid = true; wm.flushed_valid = true; wm.last_synced_seq = synced;
             wm.last_flushed_seq = flushed; wm.valid = true;
         }
         nvs_close(nvs);

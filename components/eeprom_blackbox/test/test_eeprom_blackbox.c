@@ -1,167 +1,132 @@
+/* G-03/T-02-01~04 Unity 測試（mock EEPROM + mock watermark store）。
+ * 硬體實跑前僅為編入驗證，不得宣稱通過。 */
 #include <string.h>
 #include "unity.h"
 #include "eeprom_blackbox.h"
 #include "system_types.h"
 
-// 模擬 32KB AT24C256 實體記憶體陣列
-static uint8_t  s_mock_eeprom[EEPROM_TOTAL_BYTES];
-static bool     s_page_wrap_violated = false;
-static uint32_t s_write_call_count   = 0U;
+static uint8_t s_mock[EEPROM_TOTAL_BYTES];
+static bool s_page_violated;
+static synced_watermark_t s_wm;
+static bool s_wm_present, s_flush_ok;
+static size_t s_flushed;
 
-// 模擬 flush callback 狀態
-static bool     s_flush_should_succeed = true;
-static uint32_t s_flushed_record_count = 0U;
-static uint32_t s_flushed_first_ts     = 0U;
-static uint32_t s_flushed_last_ts      = 0U;
-
-static void reset_mock_eeprom(void)
+static esp_err_t mock_wr(uint16_t a, const uint8_t *d, size_t l)
 {
-    memset(s_mock_eeprom, 0xFF, sizeof(s_mock_eeprom));
-    s_page_wrap_violated   = false;
-    s_write_call_count     = 0U;
-    s_flush_should_succeed = true;
-    s_flushed_record_count = 0U;
-    s_flushed_first_ts     = 0U;
-    s_flushed_last_ts      = 0U;
-}
-
-static esp_err_t mock_eeprom_write(uint16_t mem_addr, const uint8_t *data, size_t len)
-{
-    if ((uint32_t)mem_addr + (uint32_t)len > EEPROM_TOTAL_BYTES) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    s_write_call_count++;
-
-    // 偵測是否違反 AT24C256 64-Byte 頁邊界紅線：若跨頁則模擬實體晶片頁首回捲覆寫錯亂
-    uint16_t page_base   = (uint16_t)(mem_addr & ~(EEPROM_PAGE_SIZE - 1U));
-    uint16_t page_offset = (uint16_t)(mem_addr % EEPROM_PAGE_SIZE);
-
-    if (len > EEPROM_PAGE_SIZE || (page_offset + len) > EEPROM_PAGE_SIZE) {
-        s_page_wrap_violated = true;
-        for (size_t i = 0U; i < len; i++) {
-            uint16_t wrapped_addr = (uint16_t)(page_base + ((page_offset + i) % EEPROM_PAGE_SIZE));
-            s_mock_eeprom[wrapped_addr] = data[i];
-        }
-        return ESP_OK;
-    }
-
-    memcpy(&s_mock_eeprom[mem_addr], data, len);
+    if ((uint32_t)a + l > EEPROM_TOTAL_BYTES) return ESP_ERR_INVALID_ARG;
+    if (l > EEPROM_PAGE_SIZE || (a % EEPROM_PAGE_SIZE) + l > EEPROM_PAGE_SIZE)
+        s_page_violated = true;
+    memcpy(&s_mock[a], d, l);
     return ESP_OK;
 }
-
-static esp_err_t mock_eeprom_read(uint16_t mem_addr, uint8_t *data, size_t len)
+static esp_err_t mock_rd(uint16_t a, uint8_t *d, size_t l)
 {
-    if ((uint32_t)mem_addr + (uint32_t)len > EEPROM_TOTAL_BYTES) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    memcpy(data, &s_mock_eeprom[mem_addr], len);
+    if ((uint32_t)a + l > EEPROM_TOTAL_BYTES) return ESP_ERR_INVALID_ARG;
+    memcpy(d, &s_mock[a], l);
     return ESP_OK;
 }
-
-static esp_err_t mock_overflow_flush_cb(const sensor_record_t *records, size_t count)
+static esp_err_t wm_load(synced_watermark_t *o)
 {
-    if (!s_flush_should_succeed) {
-        return ESP_FAIL;
-    }
-    s_flushed_record_count = (uint32_t)count;
-    if (count > 0U && records != NULL) {
-        s_flushed_first_ts = records[0].timestamp;
-        s_flushed_last_ts  = records[count - 1U].timestamp;
-    }
+    if (!s_wm_present) return ESP_ERR_NOT_FOUND;
+    *o = s_wm;
     return ESP_OK;
 }
-
-TEST_CASE("eeprom_blackbox: state recovery, config retired to NVS (G-01)", "[eeprom_blackbox]")
+static esp_err_t wm_save(const synced_watermark_t *w)
 {
-    reset_mock_eeprom();
-    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_init(mock_eeprom_write, mock_eeprom_read));
-    TEST_ASSERT_FALSE(s_page_wrap_violated);
-    TEST_ASSERT_EQUAL_UINT16(0U, eeprom_bb_get_record_count());
+    s_wm = *w; s_wm_present = true;
+    return ESP_OK;
+}
+static esp_err_t flush_cb(const sensor_record_t *r, size_t n)
+{
+    (void)r;
+    if (!s_flush_ok) return ESP_FAIL;
+    s_flushed = n;
+    return ESP_OK;
+}
+static void reset_all(void)
+{
+    memset(s_mock, 0xFF, sizeof(s_mock));
+    s_page_violated = false;
+    memset(&s_wm, 0, sizeof(s_wm));
+    s_wm_present = false; s_flush_ok = false; s_flushed = 0;
+    eeprom_bb_set_watermark_store(wm_load, wm_save);
+    eeprom_bb_register_flush_cb(flush_cb);
+    eeprom_bb_set_warn_pct(90U);
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_init(mock_wr, mock_rd));
+}
+static void push_seq(uint16_t seq)
+{
+    sensor_record_t rec = {.timestamp = 1700000000U + seq, .seq_id = seq,
+                           .temperature = 250, .humidity = 550, .lux = 200,
+                           .status_flags = REC_FLAG_SHT41_VALID};
+    uint8_t alert = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_push_record(&rec, &alert));
+}
+
+TEST_CASE("eeprom G-03: 1024 layout, boot scan, config retired", "[eeprom_blackbox]")
+{
+    reset_all();
+    TEST_ASSERT_EQUAL_UINT32(1024U, EEPROM_MAX_RECORDS);
     sys_config_t cfg;
     TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, eeprom_bb_load_config(&cfg));
-    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, eeprom_bb_save_config(&cfg));
-    for (uint16_t i = 0U; i < 10U; i++) {
-        sensor_record_t rec = {
-            .timestamp = 1700000000U + i * 30U,
-            .temperature = (int16_t)(245 + i),
-            .humidity = (uint16_t)(600U + i),
-            .lux = 350U + i * 10U,
-            .status_flags = REC_FLAG_SHT41_VALID | REC_FLAG_GY30_VALID | REC_FLAG_RTC_SYNCED,
-            .crc32 = 0U,
-        };
-        uint8_t alert = STORAGE_ALERT_NONE;
-        TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_push_record(&rec, &alert));
-        TEST_ASSERT_EQUAL_UINT8(STORAGE_ALERT_NONE, alert);
-    }
-    TEST_ASSERT_FALSE(s_page_wrap_violated);
-    TEST_ASSERT_EQUAL_UINT16(10U, eeprom_bb_get_record_count());
-    /* 破壞主 state 區，應從備份 state 救回 record_count */
-    memset(&s_mock_eeprom[EEPROM_CONFIG_ADDR], 0x00, 16U);
-    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_init(mock_eeprom_write, mock_eeprom_read));
-    TEST_ASSERT_EQUAL_UINT16(10U, eeprom_bb_get_record_count());
-    sensor_record_t read_buf[10];
-    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_read_records(0U, read_buf, 10U));
-    TEST_ASSERT_EQUAL_UINT32(1700000000U, read_buf[0].timestamp);
-    TEST_ASSERT_EQUAL_INT16(254, read_buf[9].temperature);
-    TEST_ASSERT_NOT_EQUAL_UINT16(0U, read_buf[9].crc32);
+    for (uint16_t i = 0; i < 10U; i++) push_seq(i);
+    TEST_ASSERT_FALSE(s_page_violated);
+    TEST_ASSERT_EQUAL_UINT16(10U, eeprom_bb_get_unsynced_count());
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_init(mock_wr, mock_rd)); /* 重開機掃描 */
+    eeprom_bb_status_t st;
+    eeprom_bb_get_status(&st);
+    TEST_ASSERT_EQUAL_UINT16(10U, st.unsynced_count);
+    TEST_ASSERT_EQUAL_UINT16(10U, st.write_idx);
+    TEST_ASSERT_TRUE(st.has_max_seq);
+    TEST_ASSERT_EQUAL_UINT16(9U, st.max_seq);
+    sensor_record_t out[10];
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_read_records(0U, out, 10U));
+    TEST_ASSERT_EQUAL_UINT16(0U, out[0].seq_id);
+    TEST_ASSERT_EQUAL_UINT16(9U, out[9].seq_id);
 }
 
-TEST_CASE("eeprom_blackbox: 80% warning flag & 100% overflow atomic flush", "[eeprom_blackbox]")
+TEST_CASE("eeprom G-03: 921 warn, 1024 no-overwrite, watermark recycle", "[eeprom_blackbox]")
 {
-    reset_mock_eeprom();
-    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_init(mock_eeprom_write, mock_eeprom_read));
-    eeprom_bb_register_flush_cb(mock_overflow_flush_cb);
+    reset_all();
+    for (uint16_t i = 0; i < 920U; i++) push_seq(i);
+    TEST_ASSERT_FALSE(eeprom_bb_is_warn_threshold_reached());
+    sensor_record_t rec = {.timestamp = 1U, .seq_id = 920U, .temperature = 250};
+    uint8_t alert = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_push_record(&rec, &alert)); /* 第 921 筆 */
+    TEST_ASSERT_TRUE((alert & STORAGE_ALERT_EEPROM_WARN) != 0U);
+    for (uint16_t i = 921U; i < 1024U; i++) push_seq(i);
+    uint8_t before[32];
+    memcpy(before, &s_mock[0], 32U);
+    rec.seq_id = 1024U;
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, eeprom_bb_push_record(&rec, &alert));
+    TEST_ASSERT_TRUE((alert & STORAGE_ALERT_EEPROM_FULL) != 0U);
+    TEST_ASSERT_EQUAL_MEMORY(before, &s_mock[0], 32U); /* 未覆寫未同步 */
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_mark_synced(0U, 99U));
+    push_seq(1024U); /* 回收已處理 slot */
+    sensor_record_t out;
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_read_records(0U, &out, 1U));
+    TEST_ASSERT_EQUAL_UINT16(100U, out.seq_id);
+    TEST_ASSERT_FALSE(s_page_violated);
+}
 
-    // 1. 寫滿 1984 筆（EEPROM_MAX_RECORDS），並驗證 80% 警戒位元觸發
-    const uint16_t warn_threshold = (uint16_t)((EEPROM_MAX_RECORDS * 80U + 99U) / 100U); // 1588
-    bool warn_triggered = false;
-
-    for (uint16_t i = 0U; i < EEPROM_MAX_RECORDS; i++) {
-        sensor_record_t rec = {
-            .timestamp    = 10000U + i,
-            .temperature  = 250,
-            .humidity     = 550U,
-            .lux          = 200U,
-            .status_flags = REC_FLAG_SHT41_VALID | REC_FLAG_GY30_VALID,
-            .crc32        = 0U,
-        };
-        uint8_t alert = STORAGE_ALERT_NONE;
-        TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_push_record(&rec, &alert));
-
-        if ((i + 1U) >= warn_threshold) {
-            TEST_ASSERT_TRUE((alert & STORAGE_ALERT_EEPROM_80) != 0U);
-            warn_triggered = true;
-        }
-    }
-    TEST_ASSERT_TRUE(warn_triggered);
-    TEST_ASSERT_FALSE(s_page_wrap_violated);
-    TEST_ASSERT_EQUAL_UINT16(EEPROM_MAX_RECORDS, eeprom_bb_get_record_count());
-
-    // 2. 模擬 SD 卡轉存失敗（Callback 回傳 ESP_FAIL）：嚴禁淨空分區 B，1984 筆資料必須完整保留
-    s_flush_should_succeed = false;
-    sensor_record_t overflow_rec = {
-        .timestamp    = 99999U,
-        .temperature  = 265,
-        .humidity     = 500U,
-        .lux          = 400U,
-        .status_flags = REC_FLAG_SHT41_VALID,
-        .crc32        = 0U,
-    };
-    uint8_t alert_after = STORAGE_ALERT_NONE;
-    TEST_ASSERT_EQUAL(ESP_FAIL, eeprom_bb_push_record(&overflow_rec, &alert_after));
-    TEST_ASSERT_EQUAL_UINT16(EEPROM_MAX_RECORDS, eeprom_bb_get_record_count());
-    TEST_ASSERT_EQUAL_UINT32(0U, s_flushed_record_count);
-
-    // 3. 模擬 SD 卡轉存成功（Callback 回傳 ESP_OK）：淨空分區 B 並將第 1985 筆寫入索引 0
-    s_flush_should_succeed = true;
-    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_push_record(&overflow_rec, &alert_after));
-    TEST_ASSERT_EQUAL_UINT32(EEPROM_MAX_RECORDS, s_flushed_record_count);
-    TEST_ASSERT_EQUAL_UINT32(10000U, s_flushed_first_ts);
-    TEST_ASSERT_EQUAL_UINT32(10000U + EEPROM_MAX_RECORDS - 1U, s_flushed_last_ts);
-    TEST_ASSERT_EQUAL_UINT16(1U, eeprom_bb_get_record_count());
-
-    sensor_record_t latest;
-    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_read_records(0U, &latest, 1U));
-    TEST_ASSERT_EQUAL_UINT32(99999U, latest.timestamp);
+TEST_CASE("eeprom G-03: corrupt repair/skip, flush watermark, legacy", "[eeprom_blackbox]")
+{
+    reset_all();
+    for (uint16_t i = 0; i < 5U; i++) push_seq(i);
+    memset(&s_mock[5U * 32U], 0xA5, 16U); /* 端點半截損壞 */
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_init(mock_wr, mock_rd));
+    eeprom_bb_status_t st;
+    eeprom_bb_get_status(&st);
+    TEST_ASSERT_EQUAL_UINT16(5U, st.write_idx); /* 修復定位 */
+    push_seq(5U);
+    s_mock[2U * 32U] ^= 0xFFU; /* 中段損壞：跳過保留 */
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_init(mock_wr, mock_rd));
+    eeprom_bb_get_status(&st);
+    TEST_ASSERT_EQUAL_UINT16(1U, st.corrupt_count);
+    TEST_ASSERT_EQUAL_UINT16(5U, st.unsynced_count);
+    s_flush_ok = true;
+    TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_try_flush());
+    TEST_ASSERT_EQUAL_UINT32(5U, s_flushed);
+    TEST_ASSERT_EQUAL_UINT16(0U, eeprom_bb_get_unsynced_count());
+    TEST_ASSERT_TRUE(s_wm.flushed_valid);
 }

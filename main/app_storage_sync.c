@@ -2,10 +2,6 @@
 
 #include <stdio.h>
 #include <string.h>
-#include <ctype.h>
-#include <dirent.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
@@ -20,10 +16,8 @@
 
 static const char *TAG = "app_storage";
 
-#define SD_OFFLINE_DIR          "/sdcard/sensor_offline"
 #define SD_LOW_WARN_DEFAULT_MB  100U
 #define SD_FULL_LIMIT_MB        20U
-#define SD_MUTEX_WAIT_MS        1000U
 
 static SemaphoreHandle_t s_snap_mutex      = NULL;
 static sensor_record_t   s_latest_rec      = {0};
@@ -31,9 +25,9 @@ static env_stats_t       s_latest_stats    = {0};
 static bool              s_has_snapshot    = false;
 static uint8_t           s_alert_flags     = STORAGE_ALERT_NONE;
 
-static char              s_sd_cur_file[64] = {0};
-static size_t            s_sd_cur_offset   = 0;
-static uint16_t          s_ee_read_idx     = 0;
+static uint16_t s_ee_peek_count = 0;
+static uint32_t s_ee_peek_epoch = 0;
+static uint16_t s_ee_peek_last_seq = 0;
 
 void app_storage_init_bridge(void)
 {
@@ -110,6 +104,8 @@ void app_storage_get_status(uint16_t *out_eeprom_cnt, bool *out_sd_mounted,
     }
 }
 
+/* flush callback：回 ESP_OK 前 SD 必須已落盤驗證（sd_media 內部 fsync；
+ * read-back verify 與跨日分檔見 G-04）。成功後模組更新 flushed watermark。 */
 esp_err_t app_storage_eeprom_flush_to_sd(const sensor_record_t *records, size_t count)
 {
     if (records == NULL || count == 0U) {
@@ -135,141 +131,23 @@ esp_err_t app_storage_eeprom_flush_to_sd(const sensor_record_t *records, size_t 
     return err;
 }
 
-static bool is_valid_offline_bin(const char *name)
-{
-    if (name == NULL || strlen(name) != 12U) {
-        return false;
-    }
-    for (size_t i = 0; i < 8U; i++) {
-        if (!isdigit((unsigned char)name[i])) {
-            return false;
-        }
-    }
-    return (strcmp(name + 8U, ".bin") == 0);
-}
-
-static bool find_oldest_sd_file_locked(char *out_path, size_t out_len)
-{
-    DIR *dir = opendir(SD_OFFLINE_DIR);
-    if (dir == NULL) {
-        return false;
-    }
-
-    char oldest_name[16] = {0};
-    struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL) {
-        if (!is_valid_offline_bin(ent->d_name)) {
-            continue;
-        }
-        if (oldest_name[0] == '\0' || strcmp(ent->d_name, oldest_name) < 0) {
-            strncpy(oldest_name, ent->d_name, sizeof(oldest_name) - 1U);
-            oldest_name[sizeof(oldest_name) - 1U] = '\0';
-        }
-    }
-    closedir(dir);
-
-    if (oldest_name[0] == '\0') {
-        return false;
-    }
-    snprintf(out_path, out_len, "%s/%s", SD_OFFLINE_DIR, oldest_name);
-    return true;
-}
-
-static esp_err_t sd_sync_peek_batch(sensor_record_t *out_buf, size_t max_count,
-                                    size_t *out_count, void *ctx)
-{
-    (void)ctx;
-    *out_count = 0U;
-
-    if (!sd_media_is_mounted()) {
-        return ESP_OK;
-    }
-
-    SemaphoreHandle_t sd_mtx = board_get_sd_mutex();
-    if (sd_mtx == NULL ||
-        xSemaphoreTake(sd_mtx, pdMS_TO_TICKS(SD_MUTEX_WAIT_MS)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
-
-    while (1) {
-        if (s_sd_cur_file[0] == '\0') {
-            if (!find_oldest_sd_file_locked(s_sd_cur_file, sizeof(s_sd_cur_file))) {
-                break;
-            }
-            s_sd_cur_offset = 0U;
-        }
-
-        FILE *fp = fopen(s_sd_cur_file, "rb");
-        if (fp == NULL) {
-            s_sd_cur_file[0] = '\0';
-            s_sd_cur_offset  = 0U;
-            break;
-        }
-
-        (void)fseek(fp, (long)s_sd_cur_offset, SEEK_SET);
-        size_t n = fread(out_buf, sizeof(sensor_record_t), max_count, fp);
-        fclose(fp);
-
-        if (n == 0U) {
-            (void)unlink(s_sd_cur_file);
-            s_sd_cur_file[0] = '\0';
-            s_sd_cur_offset  = 0U;
-            continue;
-        }
-
-        *out_count = n;
-        break;
-    }
-
-    xSemaphoreGive(sd_mtx);
-    return ESP_OK;
-}
-
-static esp_err_t sd_sync_ack_batch(size_t count, void *ctx)
-{
-    (void)ctx;
-    if (s_sd_cur_file[0] == '\0' || count == 0U) {
-        return ESP_OK;
-    }
-
-    SemaphoreHandle_t sd_mtx = board_get_sd_mutex();
-    if (sd_mtx == NULL ||
-        xSemaphoreTake(sd_mtx, pdMS_TO_TICKS(SD_MUTEX_WAIT_MS)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
-
-    s_sd_cur_offset += count * sizeof(sensor_record_t);
-
-    struct stat st;
-    if (stat(s_sd_cur_file, &st) == 0 && s_sd_cur_offset >= (size_t)st.st_size) {
-        ESP_LOGI(TAG, "離線日誌 %s 已 100%% 補傳並獲 ACK，執行刪除", s_sd_cur_file);
-        (void)unlink(s_sd_cur_file);
-        s_sd_cur_file[0] = '\0';
-        s_sd_cur_offset  = 0U;
-    }
-
-    xSemaphoreGive(sd_mtx);
-    return ESP_OK;
-}
-
+/* G-03: peek 未同步最舊批次；ACK 後只推進 synced watermark，
+ * 不再 clear_partition_b 抹除（slot 由 watermark 回收）。 */
 static esp_err_t eeprom_sync_peek_batch(sensor_record_t *out_buf, size_t max_count,
                                         size_t *out_count, void *ctx)
 {
     (void)ctx;
     *out_count = 0U;
-
-    uint16_t total = eeprom_bb_get_record_count();
-    if (total == 0U || s_ee_read_idx >= total) {
-        s_ee_read_idx = 0U;
-        return ESP_OK;
-    }
-
-    uint16_t rem = (uint16_t)(total - s_ee_read_idx);
-    uint16_t n   = (rem < (uint16_t)max_count) ? rem : (uint16_t)max_count;
-
-    esp_err_t err = eeprom_bb_read_records(s_ee_read_idx, out_buf, n);
+    s_ee_peek_count = 0U;
+    uint16_t total = eeprom_bb_get_unsynced_count();
+    uint16_t n = (total < (uint16_t)max_count) ? total : (uint16_t)max_count;
+    if (n == 0U) return ESP_OK;
+    esp_err_t err = eeprom_bb_read_records(0U, out_buf, n);
     if (err == ESP_OK) {
         *out_count = n;
+        s_ee_peek_count = n;
+        s_ee_peek_epoch = sensor_record_get_epoch(&out_buf[n - 1U]);
+        s_ee_peek_last_seq = out_buf[n - 1U].seq_id;
     }
     return err;
 }
@@ -277,33 +155,55 @@ static esp_err_t eeprom_sync_peek_batch(sensor_record_t *out_buf, size_t max_cou
 static esp_err_t eeprom_sync_ack_batch(size_t count, void *ctx)
 {
     (void)ctx;
-    s_ee_read_idx = (uint16_t)(s_ee_read_idx + count);
-
-    uint16_t total = eeprom_bb_get_record_count();
-    if (s_ee_read_idx >= total) {
-        s_ee_read_idx = 0U;
-        refresh_alert_flags(STORAGE_ALERT_NONE);
-        return eeprom_bb_clear_partition_b();
+    if (count == 0U || s_ee_peek_count == 0U) return ESP_OK;
+    if (count < s_ee_peek_count) {
+        /* 部分 ACK：讀第 count 筆定 watermark 上限 */
+        sensor_record_t rec;
+        esp_err_t err = eeprom_bb_read_records((uint16_t)(count - 1U), &rec, 1U);
+        if (err != ESP_OK) return err;
+        return eeprom_bb_mark_synced(sensor_record_get_epoch(&rec), rec.seq_id);
     }
-    return ESP_OK;
+    esp_err_t err = eeprom_bb_mark_synced(s_ee_peek_epoch, s_ee_peek_last_seq);
+    if (err == ESP_OK) {
+        s_ee_peek_count = 0U;
+        if (eeprom_bb_get_unsynced_count() == 0U)
+            refresh_alert_flags(STORAGE_ALERT_NONE);
+    }
+    return err;
+}
+
+static void app_eeprom_warn_cb(uint16_t unsynced, bool full, bool legacy_pending)
+{
+    (void)unsynced;
+    uint8_t flags = STORAGE_ALERT_EEPROM_WARN;
+    if (full) flags |= STORAGE_ALERT_EEPROM_FULL;
+    if (legacy_pending) flags |= STORAGE_ALERT_EEPROM_LEGACY;
+    refresh_alert_flags(flags);
 }
 
 void app_storage_register_sync_sources(void)
 {
-    s_sd_cur_file[0] = '\0';
-    s_sd_cur_offset  = 0U;
-    s_ee_read_idx    = 0U;
+    app_storage_sd_reset();
+    s_ee_peek_count = 0U;
+    eeprom_bb_register_warn_cb(app_eeprom_warn_cb);
+    /* 開機舊佈局待遷移/已達警告門檻：SD 已掛載時嘗試轉存（G-03） */
+    {
+        eeprom_bb_status_t st;
+        eeprom_bb_get_status(&st);
+        if (st.legacy_pending || st.unsynced_count >= st.warn_threshold)
+            (void)eeprom_bb_try_flush();
+    }
 
     sync_engine_clear_sources();
 
     const sync_source_t src_sd = {
         .name              = "sd_offline_dir",
-        .peek_oldest_batch = sd_sync_peek_batch,
-        .ack_oldest_batch  = sd_sync_ack_batch,
+        .peek_oldest_batch = app_storage_sd_peek_batch,
+        .ack_oldest_batch  = app_storage_sd_ack_batch,
         .ctx               = NULL,
     };
     const sync_source_t src_eeprom = {
-        .name              = "eeprom_partition_b",
+        .name              = "eeprom_blackbox",
         .peek_oldest_batch = eeprom_sync_peek_batch,
         .ack_oldest_batch  = eeprom_sync_ack_batch,
         .ctx               = NULL,

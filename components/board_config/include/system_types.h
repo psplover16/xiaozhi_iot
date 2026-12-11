@@ -11,11 +11,17 @@ extern "C" {
 #endif
 
 #define SYS_CONFIG_MAGIC        0x585A494FUL
+/* G-03 新佈局：整顆 32KB = 1024 筆 x 32B，slot i 位址 i*32（每頁 2 筆，
+ * 永不跨頁）。舊佈局常數僅供遷移判定，禁止再寫入 config partition。 */
 #define EEPROM_TOTAL_BYTES      32768U
 #define EEPROM_PAGE_SIZE        64U
-#define EEPROM_CONFIG_ADDR      0x0000U
-#define EEPROM_DATA_START_ADDR  0x0400U
-#define EEPROM_MAX_RECORDS      1984U
+#define EEPROM_RECORD_SIZE      32U
+#define EEPROM_DATA_START_ADDR  0x0000U
+#define EEPROM_MAX_RECORDS      1024U
+#define EEPROM_LEGACY_CONFIG_ADDR     0x0000U
+#define EEPROM_LEGACY_BACKUP_ADDR     0x0100U
+#define EEPROM_LEGACY_DATA_START_ADDR 0x0400U
+#define EEPROM_LEGACY_MAX_RECORDS     992U /* (32768-1024)/32，舊 1984 為錯誤常數 */
 
 typedef enum {
     NET_MODE_OFFLINE = 0,
@@ -25,7 +31,10 @@ typedef enum {
 
 // 儲存警告旗標位元遮罩
 #define STORAGE_ALERT_NONE       0x00U
-#define STORAGE_ALERT_EEPROM_80  0x01U
+#define STORAGE_ALERT_EEPROM_80  0x01U /* 相容舊名：EEPROM 達 warn_pct（預設 90%） */
+#define STORAGE_ALERT_EEPROM_WARN STORAGE_ALERT_EEPROM_80
+#define STORAGE_ALERT_EEPROM_FULL 0x08U
+#define STORAGE_ALERT_EEPROM_LEGACY 0x10U /* 舊佈局/不可辨識資料待遷移，勿靜默刪除 */
 #define STORAGE_ALERT_SD_LOW     0x02U
 #define STORAGE_ALERT_SD_FULL    0x04U
 
@@ -72,10 +81,14 @@ typedef struct {
 } seq_state_t;
 
 typedef struct {
-    uint32_t seq_epoch;
-    uint16_t last_synced_seq;
-    uint16_t last_flushed_seq;
+    uint32_t seq_epoch;      /* max(synced_epoch, flushed_epoch)，相容 G-02 */
+    uint32_t synced_epoch;   /* last_synced_seq 所屬 epoch */
+    uint32_t flushed_epoch;  /* last_flushed_seq 所屬 epoch */
+    uint16_t last_synced_seq;  /* 雲端 ACK 已確認上限（含） */
+    uint16_t last_flushed_seq; /* SD 落盤驗證已確認上限（含） */
     bool     valid; /* false=遺失/損壞：保守視為全部未同步 */
+    bool     synced_valid;
+    bool     flushed_valid;
 } synced_watermark_t;
 
 void     sensor_record_set_epoch(sensor_record_t *rec, uint32_t epoch);
@@ -91,6 +104,7 @@ void     seq_state_init_from_scan(seq_state_t *st, const sensor_record_t *recs,
                                   size_t *out_skipped_crc);
 void     seq_state_observe_record(seq_state_t *st, const sensor_record_t *rec);
 bool     seq_record_is_synced(const sensor_record_t *rec, const synced_watermark_t *wm);
+bool     seq_record_is_processed(const sensor_record_t *rec, const synced_watermark_t *wm);
 int      seq_compare(uint32_t epoch_a, uint16_t seq_a, uint32_t epoch_b, uint16_t seq_b);
 
 #define SENSOR_CACHE_MUTEX_TIMEOUT_MS 50U

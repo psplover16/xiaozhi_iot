@@ -57,6 +57,7 @@ int seq_compare(uint32_t epoch_a, uint16_t seq_a, uint32_t epoch_b, uint16_t seq
     return 0;
 }
 
+static bool watermark_max(const synced_watermark_t *wm, uint32_t *e, uint16_t *s);
 static void set_next_after(seq_state_t *st, uint32_t epoch, uint16_t seq)
 {
     if (seq == 0xFFFFU) {
@@ -110,10 +111,10 @@ void seq_state_init_from_scan(seq_state_t *st, const sensor_record_t *recs,
     if (found) {
         /* 若 watermark 比掃描結果更新（資料已轉存/同步清空），以 watermark 為準避免重用 seq */
         if (wm != NULL && wm->valid) {
-            uint16_t wm_seq = (wm->last_synced_seq > wm->last_flushed_seq)
-                                  ? wm->last_synced_seq : wm->last_flushed_seq;
-            if (seq_compare(wm->seq_epoch, wm_seq, best_epoch, best_seq) > 0) {
-                set_next_after(st, wm->seq_epoch, wm_seq);
+            uint32_t we; uint16_t ws;
+            if (watermark_max(wm, &we, &ws) &&
+                seq_compare(we, ws, best_epoch, best_seq) > 0) {
+                set_next_after(st, we, ws);
                 return;
             }
         }
@@ -121,10 +122,11 @@ void seq_state_init_from_scan(seq_state_t *st, const sensor_record_t *recs,
         return;
     }
     if (wm != NULL && wm->valid) {
-        uint16_t wm_seq = (wm->last_synced_seq > wm->last_flushed_seq)
-                              ? wm->last_synced_seq : wm->last_flushed_seq;
-        set_next_after(st, wm->seq_epoch, wm_seq);
-        return;
+        uint32_t we; uint16_t ws;
+        if (watermark_max(wm, &we, &ws)) {
+            set_next_after(st, we, ws);
+            return;
+        }
     }
     /* 全空/全損壞/watermark 遺失：epoch=0,next=0；既有紀錄保守視為未同步 */
     st->seq_epoch = 0U;
@@ -132,11 +134,38 @@ void seq_state_init_from_scan(seq_state_t *st, const sensor_record_t *recs,
     st->initialized = true;
 }
 
+/* watermark 兩欄位各有 epoch；舊資料 synced/flushed_valid 未設時以 valid 為準。 */
+static bool watermark_max(const synced_watermark_t *wm, uint32_t *e, uint16_t *s)
+{
+    bool have = false;
+    if (wm->synced_valid || (wm->valid && !wm->flushed_valid)) {
+        *e = wm->synced_epoch; *s = wm->last_synced_seq; have = true;
+    }
+    if (wm->flushed_valid &&
+        (!have || seq_compare(wm->flushed_epoch, wm->last_flushed_seq, *e, *s) > 0)) {
+        *e = wm->flushed_epoch; *s = wm->last_flushed_seq; have = true;
+    }
+    return have;
+}
+
 bool seq_record_is_synced(const sensor_record_t *rec, const synced_watermark_t *wm)
 {
     if (rec == NULL || wm == NULL || !wm->valid) return false;
+    if (!wm->synced_valid && wm->flushed_valid) return false;
     return seq_compare(sensor_record_get_epoch(rec), rec->seq_id,
-                       wm->seq_epoch, wm->last_synced_seq) <= 0;
+                       wm->synced_epoch, wm->last_synced_seq) <= 0;
+}
+
+/* 已處理 = 已 ACK 或已 SD 落盤；只有此類 slot 可被回收覆寫（G-03）。 */
+bool seq_record_is_processed(const sensor_record_t *rec, const synced_watermark_t *wm)
+{
+    if (rec == NULL || wm == NULL || !wm->valid) return false;
+    uint32_t e = sensor_record_get_epoch(rec);
+    if ((wm->synced_valid || !wm->flushed_valid) &&
+        seq_compare(e, rec->seq_id, wm->synced_epoch, wm->last_synced_seq) <= 0)
+        return true;
+    return wm->flushed_valid &&
+           seq_compare(e, rec->seq_id, wm->flushed_epoch, wm->last_flushed_seq) <= 0;
 }
 
 void seq_state_observe_record(seq_state_t *st, const sensor_record_t *rec)
