@@ -88,7 +88,7 @@ TEST_CASE("eeprom_blackbox: state recovery, config retired to NVS (G-01)", "[eep
             .humidity = (uint16_t)(600U + i),
             .lux = 350U + i * 10U,
             .status_flags = REC_FLAG_SHT41_VALID | REC_FLAG_GY30_VALID | REC_FLAG_RTC_SYNCED,
-            .crc16 = 0U,
+            .crc32 = 0U,
         };
         uint8_t alert = STORAGE_ALERT_NONE;
         TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_push_record(&rec, &alert));
@@ -104,7 +104,7 @@ TEST_CASE("eeprom_blackbox: state recovery, config retired to NVS (G-01)", "[eep
     TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_read_records(0U, read_buf, 10U));
     TEST_ASSERT_EQUAL_UINT32(1700000000U, read_buf[0].timestamp);
     TEST_ASSERT_EQUAL_INT16(254, read_buf[9].temperature);
-    TEST_ASSERT_NOT_EQUAL_UINT16(0U, read_buf[9].crc16);
+    TEST_ASSERT_NOT_EQUAL_UINT16(0U, read_buf[9].crc32);
 }
 
 TEST_CASE("eeprom_blackbox: 80% warning flag & 100% overflow atomic flush", "[eeprom_blackbox]")
@@ -123,8 +123,8 @@ TEST_CASE("eeprom_blackbox: 80% warning flag & 100% overflow atomic flush", "[ee
             .temperature  = 250,
             .humidity     = 550U,
             .lux          = 200U,
-            .status_flags = REC_FLAG_DHT22_VALID | REC_FLAG_GY30_VALID,
-            .crc16        = 0U,
+            .status_flags = REC_FLAG_SHT41_VALID | REC_FLAG_GY30_VALID,
+            .crc32        = 0U,
         };
         uint8_t alert = STORAGE_ALERT_NONE;
         TEST_ASSERT_EQUAL(ESP_OK, eeprom_bb_push_record(&rec, &alert));
@@ -145,8 +145,8 @@ TEST_CASE("eeprom_blackbox: 80% warning flag & 100% overflow atomic flush", "[ee
         .temperature  = 265,
         .humidity     = 500U,
         .lux          = 400U,
-        .status_flags = REC_FLAG_DHT22_VALID,
-        .crc16        = 0U,
+        .status_flags = REC_FLAG_SHT41_VALID,
+        .crc32        = 0U,
     };
     uint8_t alert_after = STORAGE_ALERT_NONE;
     TEST_ASSERT_EQUAL(ESP_FAIL, eeprom_bb_push_record(&overflow_rec, &alert_after));

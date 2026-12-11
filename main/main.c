@@ -4,11 +4,14 @@
  */
 
 #include <stdio.h>
+#include <string.h>
+#include <dirent.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include "esp_log.h"
 #include "esp_err.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "esp_psram.h"
@@ -66,6 +69,59 @@ static void print_boot_memory_report(void)
              (unsigned)(free_spiram / 1024U), (unsigned)(min_spiram / 1024U));
 }
 
+
+/* G-02 開機 seq 接續：串流掃描 EEPROM + SD raw records（CRC 失敗跳過），
+ * 上限 65536 筆避免開機耗時失控；watermark 缺失時保守視為未同步。 */
+static void boot_seq_continuation(void)
+{
+    synced_watermark_t wm = {0};
+    nvs_handle_t nvs;
+    if (nvs_open("seq_wm", NVS_READONLY, &nvs) == ESP_OK) {
+        uint32_t epoch = 0; uint16_t synced = 0, flushed = 0;
+        if (nvs_get_u32(nvs, "epoch", &epoch) == ESP_OK &&
+            nvs_get_u16(nvs, "synced", &synced) == ESP_OK &&
+            nvs_get_u16(nvs, "flushed", &flushed) == ESP_OK) {
+            wm.seq_epoch = epoch; wm.last_synced_seq = synced;
+            wm.last_flushed_seq = flushed; wm.valid = true;
+        }
+        nvs_close(nvs);
+    }
+    sensor_hub_seq_init_from_scan(NULL, 0, wm.valid ? &wm : NULL);
+    size_t scanned = 0;
+    uint16_t total = eeprom_bb_get_record_count();
+    for (uint16_t idx = 0; idx < total && scanned < 65536U;) {
+        sensor_record_t buf[32];
+        uint16_t n = (uint16_t)((total - idx > 32U) ? 32U : (total - idx));
+        if (eeprom_bb_read_records(idx, buf, n) != ESP_OK) break;
+        for (uint16_t i = 0; i < n; i++) sensor_hub_seq_observe(&buf[i]);
+        idx = (uint16_t)(idx + n); scanned += n;
+    }
+    const char *dirs[] = {"/sdcard/logs", "/sdcard/sensor_offline"};
+    for (size_t d = 0; d < 2 && sd_media_is_mounted() && scanned < 65536U; d++) {
+        DIR *dir = opendir(dirs[d]);
+        if (dir == NULL) continue;
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL && scanned < 65536U) {
+            size_t len = strlen(ent->d_name);
+            if (len < 4 || strcmp(ent->d_name + len - 4, ".bin") != 0) continue;
+            char path[320];
+            if (snprintf(path, sizeof(path), "%s/%s", dirs[d], ent->d_name) >= (int)sizeof(path)) continue;
+            FILE *fp = fopen(path, "rb");
+            if (fp == NULL) continue;
+            sensor_record_t rec;
+            while (scanned < 65536U &&
+                   fread(&rec, sizeof(rec), 1, fp) == 1) {
+                sensor_hub_seq_observe(&rec);
+                scanned++;
+            }
+            fclose(fp);
+        }
+        closedir(dir);
+    }
+    ESP_LOGI(TAG, "G-02 boot seq scan done: scanned=%u watermark_valid=%d",
+             (unsigned)scanned, wm.valid);
+}
+
 void app_main(void)
 {
     esp_rom_printf("\r\n[BOOT_CHECK] Reached app_main!\r\n");
@@ -117,6 +173,7 @@ void app_main(void)
     }
 
     ESP_ERROR_CHECK_WITHOUT_ABORT(sensor_hub_init(app_storage_on_sensor_record));
+    boot_seq_continuation();
     ESP_ERROR_CHECK_WITHOUT_ABORT(oled_ui_init());
 
     /* 6. 初始化第 2 層雙核心業務元件並註冊零耦合 Hook */

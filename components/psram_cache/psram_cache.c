@@ -166,7 +166,7 @@ esp_err_t psram_cache_get_stats(uint32_t window_seconds, uint32_t now_ts, env_st
         out_stats->valid_count++;
         uint32_t rel_pos = i - start_offset;
 
-        if ((r->status_flags & REC_FLAG_DHT22_VALID) != 0U) {
+        if ((r->status_flags & REC_FLAG_SHT41_VALID) != 0U) {
             if (r->temperature != INVALID_TEMP_VALUE) {
                 float t = (float)r->temperature / 10.0f;
                 temp_sum += (double)t;

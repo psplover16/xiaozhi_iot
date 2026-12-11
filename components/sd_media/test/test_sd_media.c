@@ -24,8 +24,8 @@ TEST_CASE("sd_media: audio format detection & argument validation", "[sd_media]"
         .temperature  = 250,
         .humidity     = 600U,
         .lux          = 300U,
-        .status_flags = REC_FLAG_DHT22_VALID,
-        .crc16        = 0U,
+        .status_flags = REC_FLAG_SHT41_VALID,
+        .crc32        = 0U,
     };
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, sd_media_append_offline_records(20261119U, NULL, 1U));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, sd_media_append_offline_records(20261119U, &dummy_rec, 0U));
@@ -42,9 +42,9 @@ TEST_CASE("sd_media: degraded mode guard & conditional SD log append CRC32", "[s
     }
 
     sensor_record_t batch1[3] = {
-        { .timestamp = 1700000010U, .temperature = 245, .humidity = 580U, .lux = 210U, .status_flags = REC_FLAG_DHT22_VALID, .crc16 = 0U },
-        { .timestamp = 1700000020U, .temperature = 246, .humidity = 582U, .lux = 215U, .status_flags = REC_FLAG_DHT22_VALID, .crc16 = 0U },
-        { .timestamp = 1700000030U, .temperature = 247, .humidity = 585U, .lux = 220U, .status_flags = REC_FLAG_DHT22_VALID, .crc16 = 0U },
+        { .timestamp = 1700000010U, .temperature = 245, .humidity = 580U, .lux = 210U, .status_flags = REC_FLAG_SHT41_VALID, .crc32 = 0U },
+        { .timestamp = 1700000020U, .temperature = 246, .humidity = 582U, .lux = 215U, .status_flags = REC_FLAG_SHT41_VALID, .crc32 = 0U },
+        { .timestamp = 1700000030U, .temperature = 247, .humidity = 585U, .lux = 220U, .status_flags = REC_FLAG_SHT41_VALID, .crc32 = 0U },
     };
 
     if (!sd_media_is_mounted()) {
@@ -60,8 +60,8 @@ TEST_CASE("sd_media: degraded mode guard & conditional SD log append CRC32", "[s
         TEST_ASSERT_EQUAL(ESP_OK, sd_media_append_offline_records(test_date, batch1, 3U));
 
         sensor_record_t batch2[2] = {
-            { .timestamp = 1700000040U, .temperature = 248, .humidity = 590U, .lux = 230U, .status_flags = REC_FLAG_GY30_VALID, .crc16 = 0U },
-            { .timestamp = 1700000050U, .temperature = 249, .humidity = 595U, .lux = 240U, .status_flags = REC_FLAG_GY30_VALID, .crc16 = 0U },
+            { .timestamp = 1700000040U, .temperature = 248, .humidity = 590U, .lux = 230U, .status_flags = REC_FLAG_GY30_VALID, .crc32 = 0U },
+            { .timestamp = 1700000050U, .temperature = 249, .humidity = 595U, .lux = 240U, .status_flags = REC_FLAG_GY30_VALID, .crc32 = 0U },
         };
         TEST_ASSERT_EQUAL(ESP_OK, sd_media_append_offline_records(test_date, batch2, 2U));
 

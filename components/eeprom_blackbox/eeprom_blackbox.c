@@ -150,10 +150,7 @@ esp_err_t eeprom_bb_push_record(const sensor_record_t *rec, uint8_t *out_alert_f
     }
 
     sensor_record_t rec_copy = *rec;
-    if (rec_copy.crc16 == 0U) {
-        rec_copy.crc16 = board_calc_crc16((const uint8_t *)&rec_copy,
-                                          offsetof(sensor_record_t, crc16));
-    }
+    sensor_record_finalize_crc32(&rec_copy); /* G-02: 統一 CRC32（前 28 bytes） */
 
     uint16_t write_addr = (uint16_t)(EEPROM_DATA_START_ADDR +
                                      (uint32_t)s_eeprom_ctx.record_count * sizeof(sensor_record_t));

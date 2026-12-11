@@ -137,7 +137,7 @@ static void render_middle_section(void)
     char line_lux[24];
 
     bool dht_valid = s_ui.has_record &&
-                     ((s_ui.record.status_flags & REC_FLAG_DHT22_VALID) != 0U) &&
+                     ((s_ui.record.status_flags & REC_FLAG_SHT41_VALID) != 0U) &&
                      (s_ui.record.temperature != INVALID_TEMP_VALUE) &&
                      (s_ui.record.humidity != INVALID_HUMI_VALUE);
 

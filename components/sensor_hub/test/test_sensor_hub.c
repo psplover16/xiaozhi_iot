@@ -45,7 +45,7 @@ TEST_CASE("env_sensors drivers validate NULL arguments safely", "[env_sensors][p
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, env_gy30_read_lux(NULL));
 }
 
-TEST_CASE("sensor_hub init and Core 1 polling task produce valid CRC16 records", "[sensor_hub][phase4]")
+TEST_CASE("sensor_hub init and polling task produce valid CRC32 records", "[sensor_hub][phase4]")
 {
     s_test_cb_count = 0;
     memset(&s_test_last_rec, 0, sizeof(s_test_last_rec));
@@ -58,13 +58,11 @@ TEST_CASE("sensor_hub init and Core 1 polling task produce valid CRC16 records",
 
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1U, s_test_cb_count);
 
-    /* 驗證 16-Byte 紀錄的 CRC16 校驗碼 */
-    uint16_t expected_crc = board_calc_crc16((const uint8_t *)&s_test_last_rec,
-                                             offsetof(sensor_record_t, crc16));
-    TEST_ASSERT_EQUAL_UINT16(expected_crc, s_test_last_rec.crc16);
+    /* G-02: 32-Byte 紀錄 CRC32（前 28 bytes）且 seq 已配發 */
+    TEST_ASSERT_TRUE(sensor_record_crc32_valid(&s_test_last_rec));
 
-    /* 驗證 DHT22 旗標與降級數值一致性 */
-    if ((s_test_last_rec.status_flags & REC_FLAG_DHT22_VALID) == 0U) {
+    /* 驗證 SHT41 旗標與降級數值一致性 */
+    if ((s_test_last_rec.status_flags & REC_FLAG_SHT41_VALID) == 0U) {
         TEST_ASSERT_EQUAL_INT16(INVALID_TEMP_VALUE, s_test_last_rec.temperature);
         TEST_ASSERT_EQUAL_UINT16(INVALID_HUMI_VALUE, s_test_last_rec.humidity);
     } else {
@@ -72,4 +70,25 @@ TEST_CASE("sensor_hub init and Core 1 polling task produce valid CRC16 records",
         TEST_ASSERT_LESS_OR_EQUAL_INT16(800, s_test_last_rec.temperature);
         TEST_ASSERT_LESS_OR_EQUAL_UINT16(1000U, s_test_last_rec.humidity);
     }
+}
+TEST_CASE("G-02 seq wrap increments epoch and scan skips CRC failures", "[sensor_hub][g02]")
+{
+    sensor_record_t recs[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        recs[i].timestamp = 1700000000U + (uint32_t)i;
+        recs[i].seq_id = (uint16_t)(65534U + (uint32_t)i);
+        sensor_record_set_epoch(&recs[i], 2U);
+        sensor_record_finalize_crc32(&recs[i]);
+    }
+    recs[1].temperature ^= 0x55; /* 破壞 CRC：掃描須跳過 */
+    seq_state_t st = {0};
+    size_t skipped = 0;
+    seq_state_init_from_scan(&st, recs, 3, NULL, &skipped);
+    TEST_ASSERT_EQUAL_UINT32(1U, (uint32_t)skipped);
+    uint32_t epoch = 0; uint16_t seq = 0;
+    TEST_ASSERT_TRUE(seq_state_allocate(&st, &epoch, &seq));
+    TEST_ASSERT_EQUAL_UINT32(3U, epoch); /* 65535 後 epoch+1, seq=0 */
+    TEST_ASSERT_EQUAL_UINT16(0U, seq);
+    synced_watermark_t lost = {.valid = false};
+    TEST_ASSERT_FALSE(seq_record_is_synced(&recs[0], &lost));
 }

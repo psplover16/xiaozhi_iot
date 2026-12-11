@@ -36,11 +36,7 @@ typedef enum {
 #define REC_FLAG_RTC_SYNCED      (1U << 3)
 #define REC_FLAG_NET_ONLINE      (1U << 4)
 
-// 相容舊版狀態旗標別名（將於 Phase 1/2 重構完成後移除）
-#define REC_FLAG_DHT22_VALID     REC_FLAG_SHT41_VALID
-#define REC_FLAG_RTC_VALID       REC_FLAG_RTC_SYNCED
-#define REC_FLAG_MODE_SHIFT      4U
-#define REC_FLAG_MODE_MASK       (0x03U << 4)
+// G-02: 舊 DHT22 alias / RTC alias / mode mask 已移除；bit4 僅為 NET_ONLINE。
 
 // 感測器無效數值預設標記
 #define INVALID_TEMP_VALUE       ((int16_t)0x7FFF)
@@ -58,11 +54,8 @@ typedef struct __attribute__((packed)) {
     uint16_t nox_index;        // 2B: SGP41 NOx 指標 (0~500)
     uint16_t peak_voc;         // 2B: 該 60 秒視窗內之最高 VOC 峰值
     uint16_t status_flags;     // 2B: 狀態旗標 (感測器在線、網路在線、校時標記)
-    uint8_t  reserved[6];      // 6B: 保留欄位 (供未來擴充或對齊填充)
-    union {
-        uint32_t crc32;        // 4B: 整筆資料的 CRC32 校驗碼
-        uint16_t crc16;        // 相容舊版欄位別名（將於 Phase 1/2 重構後移除）
-    };
+    uint8_t  reserved[6];      // 6B: reserved[0..3]=seq_epoch LE，[4..5] 保留 0
+    uint32_t crc32;            // 4B: 前 28 bytes 的 CRC32（G-02 統一，廢除 CRC16）
 } sensor_record_t; // 固定 32 Bytes
 
 #ifdef __cplusplus
@@ -70,6 +63,35 @@ static_assert(sizeof(sensor_record_t) == 32, "sensor_record_t must be exactly 32
 #else
 _Static_assert(sizeof(sensor_record_t) == 32, "sensor_record_t must be exactly 32 bytes");
 #endif
+
+/* ---- G-02 seq_id / seq_epoch / synced watermark ---- */
+typedef struct {
+    uint32_t seq_epoch;
+    uint16_t next_seq;
+    bool     initialized;
+} seq_state_t;
+
+typedef struct {
+    uint32_t seq_epoch;
+    uint16_t last_synced_seq;
+    uint16_t last_flushed_seq;
+    bool     valid; /* false=遺失/損壞：保守視為全部未同步 */
+} synced_watermark_t;
+
+void     sensor_record_set_epoch(sensor_record_t *rec, uint32_t epoch);
+uint32_t sensor_record_get_epoch(const sensor_record_t *rec);
+void     sensor_record_finalize_crc32(sensor_record_t *rec);
+bool     sensor_record_crc32_valid(const sensor_record_t *rec);
+/* 只有歸檔快照呼叫：配發 (epoch,seq)，65535 後 seq=0 且 epoch+1。 */
+bool     seq_state_allocate(seq_state_t *st, uint32_t *out_epoch, uint16_t *out_seq);
+/* 開機接續：掃描 CRC 有效紀錄取 (epoch,seq) 最大值；CRC 失敗跳過並計數。
+ * 無有效紀錄時用有效 watermark；皆無則 epoch=0,next_seq=0。掃描上限由呼叫端分批。 */
+void     seq_state_init_from_scan(seq_state_t *st, const sensor_record_t *recs,
+                                  size_t count, const synced_watermark_t *wm,
+                                  size_t *out_skipped_crc);
+void     seq_state_observe_record(seq_state_t *st, const sensor_record_t *rec);
+bool     seq_record_is_synced(const sensor_record_t *rec, const synced_watermark_t *wm);
+int      seq_compare(uint32_t epoch_a, uint16_t seq_a, uint32_t epoch_b, uint16_t seq_b);
 
 #define SENSOR_CACHE_MUTEX_TIMEOUT_MS 50U
 

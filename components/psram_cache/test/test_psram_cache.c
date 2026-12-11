@@ -33,8 +33,8 @@ TEST_CASE("psram_cache: ring wrap-around overwrite and window stats", "[psram_ca
             .temperature  = (int16_t)(180 + (int16_t)(i * 20)), // 18.0, 20.0, 22.0, 24.0, 26.0, 28.0 C
             .humidity     = (uint16_t)(450U + i * 50U),         // 45.0% ~ 70.0%
             .lux          = (i + 1U) * 100U,                    // 100 ~ 600 lux
-            .status_flags = REC_FLAG_DHT22_VALID | REC_FLAG_GY30_VALID | REC_FLAG_RTC_VALID,
-            .crc16        = 0U,
+            .status_flags = REC_FLAG_SHT41_VALID | REC_FLAG_GY30_VALID | REC_FLAG_RTC_SYNCED,
+            .crc32        = 0U,
         };
         TEST_ASSERT_EQUAL(ESP_OK, psram_cache_push(&rec));
     }
@@ -71,8 +71,8 @@ TEST_CASE("psram_cache: invalid sensor flags and summary formatting", "[psram_ca
         .temperature  = INVALID_TEMP_VALUE,
         .humidity     = INVALID_HUMI_VALUE,
         .lux          = 999U,
-        .status_flags = 0U, // DHT22 與 GY30 皆未標記 VALID
-        .crc16        = 0U,
+        .status_flags = 0U, // SHT41 與 GY30 皆未標記 VALID
+        .crc32        = 0U,
     };
     TEST_ASSERT_EQUAL(ESP_OK, psram_cache_push(&bad_rec));
 

@@ -36,6 +36,7 @@ static bool                 s_ds3231_ready      = false;
 static bool                 s_gy30_ready        = false;
 
 static sensor_record_t      s_latest_record     = {0};
+static seq_state_t          s_seq_state         = {0};
 
 static void sensor_hub_collect_once(sensor_record_t *out_rec)
 {
@@ -46,7 +47,7 @@ static void sensor_hub_collect_once(sensor_record_t *out_rec)
     if (s_ds3231_ready) {
         struct tm rtc_tm = {0};
         if (env_ds3231_get_time(&rtc_tm) == ESP_OK) {
-            out_rec->status_flags |= REC_FLAG_RTC_VALID;
+            out_rec->status_flags |= REC_FLAG_RTC_SYNCED;
             /* 若系統時鐘尚未有效同步，從 DS3231 補同步 */
             if (now < VALID_EPOCH_THRESHOLD) {
                 if (env_ds3231_sync_to_system() == ESP_OK) {
@@ -70,9 +71,12 @@ static void sensor_hub_collect_once(sensor_record_t *out_rec)
         out_rec->lux = 0;
     }
 
-    /* 4. 計算前段欄位 CRC16 校驗碼 */
-    out_rec->crc16 = board_calc_crc16((const uint8_t *)out_rec,
-                                      offsetof(sensor_record_t, crc16));
+    /* 4. G-02: 只有歸檔紀錄配發 seq（重傳/轉存不改 seq），並統一 CRC32 */
+    uint32_t epoch = 0; uint16_t seq = 0;
+    (void)seq_state_allocate(&s_seq_state, &epoch, &seq);
+    out_rec->seq_id = seq;
+    sensor_record_set_epoch(out_rec, epoch);
+    sensor_record_finalize_crc32(out_rec);
 }
 
 static void task_sensor_poll(void *arg)
@@ -99,6 +103,21 @@ static void task_sensor_poll(void *arg)
 
         vTaskDelayUntil(&last_wake_time, poll_period);
     }
+}
+
+void sensor_hub_seq_observe(const sensor_record_t *rec)
+{
+    seq_state_observe_record(&s_seq_state, rec);
+}
+
+void sensor_hub_seq_init_from_scan(const sensor_record_t *recs, size_t count,
+                                   const synced_watermark_t *wm)
+{
+    size_t skipped = 0;
+    seq_state_init_from_scan(&s_seq_state, recs, count, wm, &skipped);
+    ESP_LOGI(TAG, "seq continuation: epoch=%lu next=%u (scanned=%u skipped_crc=%u)",
+             (unsigned long)s_seq_state.seq_epoch, s_seq_state.next_seq,
+             (unsigned)count, (unsigned)skipped);
 }
 
 esp_err_t sensor_hub_init(sensor_new_record_cb on_record_cb)

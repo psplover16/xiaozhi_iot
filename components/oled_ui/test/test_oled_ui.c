@@ -30,8 +30,8 @@ TEST_CASE("oled_ui renders three-tier layout and top alert banner at 10FPS", "[o
         .temperature = 256,   /* 25.6 C */
         .humidity = 605,      /* 60.5 % */
         .lux = 350,
-        .status_flags = REC_FLAG_DHT22_VALID | REC_FLAG_GY30_VALID | REC_FLAG_RTC_VALID,
-        .crc16 = 0
+        .status_flags = REC_FLAG_SHT41_VALID | REC_FLAG_GY30_VALID | REC_FLAG_RTC_SYNCED,
+        .crc32 = 0
     };
 
     env_stats_t stats = {
