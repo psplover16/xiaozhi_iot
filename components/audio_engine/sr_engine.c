@@ -4,6 +4,7 @@
  */
 
 #include "sr_engine.h"
+#include "sr_engine_priv.h"
 #include "audio_engine_priv.h"
 #include "aec_ref.h"
 
@@ -27,14 +28,6 @@
 
 static const char *TAG = "sr_engine";
 
-#define SR_CMD_LISTEN_TIMEOUT_MS  6000U
-#define SR_PCM_RINGBUF_BYTES      (32U * 1024U)
-#define SR_FEED_TASK_STACK        (6U * 1024U)
-#define SR_DETECT_TASK_STACK      (8U * 1024U)
-#define SR_FEED_TASK_PRIO         6
-#define SR_DETECT_TASK_PRIO       6
-#define SR_CORE_ID                1
-#define MAX_DYNAMIC_CMDS          64
 
 typedef struct {
     voice_cmd_id_t cmd_id;
@@ -78,7 +71,6 @@ static volatile int64_t           s_cmd_start_ms  = 0;
 static voice_cmd_id_t             s_id_to_cmd[MAX_DYNAMIC_CMDS + 1];
 static int                        s_next_cmd_id   = 1;
 static bool                       s_initialized   = false;
-static bool                       s_tasks_started = false;
 
 static void set_sr_state(sr_listen_state_t next)
 {
@@ -186,7 +178,7 @@ esp_err_t sr_engine_init(voice_cmd_callback_t cmd_cb, sr_state_change_cb_t state
     return ESP_OK;
 }
 
-static void return_to_wake_listen(void)
+void sr_priv_return_to_wake_listen(void)
 {
     if (s_afe_handle != NULL && s_afe_data != NULL) {
         s_afe_handle->enable_wakenet(s_afe_data);
@@ -198,122 +190,39 @@ bool sr_engine_poll_timeout(void)
 {
     if (s_state == SR_STATE_CMD_LISTEN &&
         ((esp_timer_get_time() / 1000LL) - s_cmd_start_ms) >= (int64_t)SR_CMD_LISTEN_TIMEOUT_MS) {
-        return_to_wake_listen();
+        sr_priv_return_to_wake_listen();
         return true;
     }
     return false;
 }
 
-static void task_sr_feed(void *arg)
+
+
+/* --- sr_engine_priv.h accessors (G-11 split; state stays here) --- */
+const esp_afe_sr_iface_t *sr_priv_afe(void) { return s_afe_handle; }
+esp_afe_sr_data_t *sr_priv_afe_data(void) { return s_afe_data; }
+const esp_mn_iface_t *sr_priv_mn(void) { return s_multinet; }
+model_iface_data_t *sr_priv_mn_data(void) { return s_mn_data; }
+RingbufHandle_t sr_priv_pcm_rb(void) { return s_pcm_rb; }
+sr_listen_state_t sr_priv_state(void) { return s_state; }
+void sr_priv_set_state(sr_listen_state_t next) { set_sr_state(next); }
+void sr_priv_emit_cmd(voice_cmd_id_t cmd)
 {
-    (void)arg;
-    const size_t chunk_frames = (size_t)s_afe_handle->get_feed_chunksize(s_afe_data);
-    const size_t feed_ch      = (size_t)s_afe_handle->get_feed_channel_num(s_afe_data);
-    const size_t mic_bytes    = chunk_frames * 2U * sizeof(int16_t);
-
-    int16_t *mic_buf  = heap_caps_malloc(mic_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    int16_t *ref_buf  = heap_caps_malloc(chunk_frames * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    int16_t *feed_buf = heap_caps_malloc(chunk_frames * feed_ch * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (mic_buf == NULL || ref_buf == NULL || feed_buf == NULL) {
-        heap_caps_free(mic_buf);
-        heap_caps_free(ref_buf);
-        heap_caps_free(feed_buf);
-        vTaskDelete(NULL);
-        return;
-    }
-
-    uint8_t *mic_raw = (uint8_t *)mic_buf;
-    size_t filled = 0U;
-    while (1) {
-        size_t item_size = 0U;
-        uint8_t *item = (uint8_t *)xRingbufferReceiveUpTo(
-            s_pcm_rb, &item_size, pdMS_TO_TICKS(50), mic_bytes - filled);
-        if (item != NULL && item_size > 0U) {
-            memcpy(mic_raw + filled, item, item_size);
-            vRingbufferReturnItem(s_pcm_rb, item);
-            filled += item_size;
-            if (filled >= mic_bytes) {
-                if (feed_ch == 3U) {
-                    (void)aec_ref_read(ref_buf, chunk_frames);
-                    for (size_t i = 0; i < chunk_frames; i++) {
-                        feed_buf[i * 3U]      = mic_buf[i * 2U];
-                        feed_buf[i * 3U + 1U] = mic_buf[i * 2U + 1U];
-                        feed_buf[i * 3U + 2U] = ref_buf[i];
-                    }
-                } else {
-                    memcpy(feed_buf, mic_buf, mic_bytes);
-                }
-                s_afe_handle->feed(s_afe_data, feed_buf);
-                filled = 0U;
-            }
-        }
-    }
+    if (s_cmd_cb != NULL) s_cmd_cb(cmd);
 }
-
-static void task_sr_detect(void *arg)
+voice_cmd_id_t sr_priv_mapped_cmd(int mn_cmd_id)
 {
-    (void)arg;
-    while (1) {
-        afe_fetch_result_t *res = s_afe_handle->fetch(s_afe_data);
-        if (res == NULL || res->ret_value == ESP_FAIL) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-        if (res->data != NULL && res->data_size > 0) {
-            audio_engine_push_afe_mono(res->data, (size_t)res->data_size / sizeof(int16_t));
-        }
-        if (s_state == SR_STATE_WAKE_LISTEN) {
-            if (res->wakeup_state == WAKENET_DETECTED) {
-                s_afe_handle->disable_wakenet(s_afe_data);
-                s_multinet->clean(s_mn_data);
-                s_cmd_start_ms = esp_timer_get_time() / 1000LL;
-                set_sr_state(SR_STATE_CMD_LISTEN);
-                if (s_cmd_cb != NULL) s_cmd_cb(VOICE_CMD_WAKEUP);
-            }
-            continue;
-        }
-        if (s_state == SR_STATE_CMD_LISTEN) {
-            if (sr_engine_poll_timeout()) {
-                ESP_LOGI(TAG, "離線命令視窗逾時 (6000ms)，退回喚醒監聽");
-                continue;
-            }
-            esp_mn_state_t mn_state = s_multinet->detect(s_mn_data, res->data);
-            if (mn_state == ESP_MN_STATE_DETECTED) {
-                esp_mn_results_t *mn_res = s_multinet->get_results(s_mn_data);
-                if (mn_res != NULL && mn_res->num > 0) {
-                    int cmd_idx = mn_res->command_id[0];
-                    if (cmd_idx >= 1 && cmd_idx <= MAX_DYNAMIC_CMDS &&
-                        s_id_to_cmd[cmd_idx] != VOICE_CMD_NONE && s_cmd_cb != NULL) {
-                        s_cmd_cb(s_id_to_cmd[cmd_idx]);
-                    }
-                }
-                return_to_wake_listen();
-            } else if (mn_state == ESP_MN_STATE_TIMEOUT) {
-                return_to_wake_listen();
-            }
-        }
-    }
+    return sr_engine_get_mapped_cmd(mn_cmd_id);
+}
+void sr_priv_mark_cmd_start(void)
+{
+    s_cmd_start_ms = esp_timer_get_time() / 1000LL;
 }
 
 esp_err_t sr_engine_start_tasks(void)
 {
     if (!s_initialized) return ESP_ERR_INVALID_STATE;
-    if (s_tasks_started) return ESP_OK;
-
-    size_t drain_sz = 0U;
-    void *drain_ptr = NULL;
-    while ((drain_ptr = xRingbufferReceiveUpTo(s_pcm_rb, &drain_sz, 0, SR_PCM_RINGBUF_BYTES)) != NULL) {
-        vRingbufferReturnItem(s_pcm_rb, drain_ptr);
-    }
-
-    if (xTaskCreatePinnedToCore(task_sr_feed, "task_sr_feed", SR_FEED_TASK_STACK,
-                                NULL, SR_FEED_TASK_PRIO, NULL, SR_CORE_ID) != pdPASS ||
-        xTaskCreatePinnedToCore(task_sr_detect, "task_sr_detect", SR_DETECT_TASK_STACK,
-                                NULL, SR_DETECT_TASK_PRIO, NULL, SR_CORE_ID) != pdPASS) {
-        return ESP_ERR_NO_MEM;
-    }
-    s_tasks_started = true;
-    return ESP_OK;
+    return sr_tasks_start();
 }
 
 sr_listen_state_t sr_engine_get_state(void) { return s_state; }

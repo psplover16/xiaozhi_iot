@@ -26,10 +26,15 @@ extern sd_media_ctx_t g_sd_ctx;
 
 bool      sd_media_lock(void);
 void      sd_media_unlock(void);
+/* 呼叫端須已持 SD 鎖。查詢失敗回錯誤碼（與 free=0 卡滿嚴格區分，
+ * 避免 purge/append 因暫時性查詢失敗誤判卡滿而刪檔或拒寫）。 */
+esp_err_t sd_media_free_bytes_locked(uint64_t *out_free_bytes);
 esp_err_t sd_media_ensure_dir(const char *dir_path);
 esp_err_t sd_media_acquire_i2s_tx(uint32_t sample_rate, i2s_chan_handle_t *out_chan);
 esp_err_t sd_media_play_wav_file(const char *filepath);
 esp_err_t sd_media_play_mp3_file(const char *filepath);
+esp_err_t sd_media_play_wav_mem(const uint8_t *buf, size_t len);
+esp_err_t sd_media_play_mp3_mem(const uint8_t *buf, size_t len);
 /* logger 內部：舊 batch-header 檔隔離與 sensor_offline 合併（sd_media_init 呼叫，
  * 呼叫端不得持 SD 鎖）。 */
 esp_err_t sd_media_logger_migrate_legacy(void);

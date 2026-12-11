@@ -61,6 +61,7 @@ void      eeprom_bb_reset_pointer(void);
 uint16_t  eeprom_bb_get_unsynced_count(void);
 bool      eeprom_bb_is_warn_threshold_reached(void);
 void      eeprom_bb_get_status(eeprom_bb_status_t *out);
+/* T-02-03: 開機掃描結果（init/reset_pointer 時搜尋）；total=有效筆數。 */
 esp_err_t eeprom_find_write_head(uint16_t *out_write_idx, uint16_t *out_total_count);
 /* 讀未同步紀錄（舊到新），start_idx 為未同步序號；損壞/已處理不回傳。 */
 esp_err_t eeprom_bb_read_records(uint16_t start_idx, sensor_record_t *out_buf, uint16_t count);

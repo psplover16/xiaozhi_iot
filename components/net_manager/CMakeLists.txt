@@ -1,14 +1,23 @@
 idf_component_register(
     SRCS
         "net_manager.c"
+        "net_hooks.c"
         "net_config_store.c"
         "net_switch.c"
         "net_button.c"
         "net_mode_ctrl.c"
+        "net_ap_setup.c"
+        "net_wifi_apply.c"
         "web_config.c"
+        "web_form.c"
+        "web_dashboard.c"
+        "web_validate.c"
+        "web_api_util.c"
         "web_api.c"
-        "sync_engine.c"
+        "sync_pipeline.c"
+        "cloud_client.c"
         "voice_cloud.c"
+        "voice_cloud_url.c"
     INCLUDE_DIRS
         "include"
     EMBED_TXTFILES
@@ -28,4 +37,6 @@ idf_component_register(
         esp_timer
         mdns
         cjson
+        esp_hw_support
+        mbedtls
 )

@@ -1,4 +1,5 @@
 #include "net_manager_priv.h"
+#include "cloud_proto_core.h"
 #include "board_bsp.h"
 
 #include <stdio.h>
@@ -16,21 +17,22 @@
 
 static const char *TAG = "net_manager";
 
-#define SYNC_RETRY_INTERVAL_MS  10000U
-#define BTN_POLL_INTERVAL_MS    20U
+#define NET_LOOP_INTERVAL_MS    20U
 #define LIVE_QUEUE_LEN          32U
 #define LIVE_UPLOAD_BATCH_MAX   16U
 
 static SemaphoreHandle_t    s_net_mutex         = NULL;
 static QueueHandle_t        s_live_rec_queue    = NULL;
 static TaskHandle_t         s_net_task          = NULL;
-static net_manager_hooks_t  s_hooks             = {0};
 
 static volatile bool        s_sta_has_ip        = false;
 static volatile bool        s_need_got_ip_cb    = false;
-static volatile bool        s_need_history_sync = false;
-static TickType_t           s_last_sync_tick    = 0;
 static bool                 s_initialized       = false;
+
+void net_mgr_flag_got_ip(void)
+{
+    s_need_got_ip_cb = true;
+}
 
 bool net_mgr_is_sta_connected(void)
 {
@@ -41,87 +43,6 @@ void net_mgr_set_sta_connected(bool connected, const char *ip_str)
 {
     (void)ip_str;
     s_sta_has_ip = connected;
-}
-
-void net_mgr_query_storage_status(uint16_t *out_eeprom_cnt,
-                                  bool *out_sd_mounted,
-                                  uint32_t *out_sd_free_mb)
-{
-    if (s_hooks.get_storage_status != NULL) {
-        s_hooks.get_storage_status(out_eeprom_cnt, out_sd_mounted,
-                                   out_sd_free_mb, s_hooks.user_ctx);
-    } else {
-        *out_eeprom_cnt = 0;
-        *out_sd_mounted = false;
-        *out_sd_free_mb = 0;
-    }
-}
-
-void net_mgr_notify_mode(net_mode_t mode, const char *info)
-{
-    if (s_hooks.on_mode_changed != NULL) {
-        s_hooks.on_mode_changed(mode, info, s_hooks.user_ctx);
-    }
-}
-
-void net_mgr_notify_got_ip(void)
-{
-    s_need_got_ip_cb = true;
-}
-
-void net_mgr_notify_config_saved(const sys_config_t *cfg)
-{
-    if (s_hooks.on_config_saved != NULL && cfg != NULL) {
-        s_hooks.on_config_saved(cfg, s_hooks.user_ctx);
-    }
-}
-
-void net_mgr_notify_play_file(const char *filepath)
-{
-    if (s_hooks.on_play_audio_file != NULL && filepath != NULL) {
-        (void)s_hooks.on_play_audio_file(filepath, s_hooks.user_ctx);
-    }
-}
-
-void net_mgr_notify_tts_ready(const uint8_t *data, size_t len,
-                              const char *content_type)
-{
-    if (s_hooks.on_tts_audio_ready != NULL && data != NULL && len > 0U) {
-        (void)s_hooks.on_tts_audio_ready(data, len, content_type, s_hooks.user_ctx);
-    }
-}
-
-bool net_mgr_is_audio_busy(void)
-{
-    if (s_hooks.is_audio_busy != NULL) {
-        return s_hooks.is_audio_busy(s_hooks.user_ctx);
-    }
-    return false;
-}
-
-esp_err_t net_mgr_get_sys_status(sys_status_snapshot_t *out_status)
-{
-    if (out_status == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    memset(out_status, 0, sizeof(sys_status_snapshot_t));
-    if (s_hooks.get_sys_status != NULL) {
-        return s_hooks.get_sys_status(out_status, s_hooks.user_ctx);
-    }
-    return ESP_ERR_NOT_SUPPORTED;
-}
-
-esp_err_t net_mgr_exec_ctrl_cmd(ctrl_cmd_id_t cmd)
-{
-    if (s_hooks.exec_ctrl_cmd != NULL) {
-        return s_hooks.exec_ctrl_cmd(cmd, s_hooks.user_ctx);
-    }
-    return ESP_ERR_NOT_SUPPORTED;
-}
-
-void net_mgr_trigger_history_sync(void)
-{
-    s_need_history_sync = true;
 }
 
 static void wifi_event_handler(void *arg, esp_event_base_t base,
@@ -157,13 +78,22 @@ static void process_record_pipeline(void)
         return;
     }
 
+    /* G-06A: only the ACK-accepted prefix is done; the unACKed tail
+     * (partial ACK, epoch split, or any failure) goes offline. */
+    size_t accepted = 0;
     bool can_live = net_mode_ctrl_is_cloud_active() && sync_engine_is_live_unlocked();
-    if (can_live && net_mgr_http_upload_batch(batch, count) == ESP_OK) {
-        return;
+    if (can_live) {
+        (void)net_mgr_http_upload_batch(batch, count, &accepted);
+        if (accepted > count) accepted = 0;
     }
-    if (s_hooks.on_offline_record != NULL) {
-        for (size_t i = 0; i < count; i++) {
-            (void)s_hooks.on_offline_record(&batch[i], s_hooks.user_ctx);
+    if (net_mgr_hooks()->on_offline_record != NULL) {
+        for (size_t i = accepted; i < count; i++) {
+            (void)net_mgr_hooks()->on_offline_record(&batch[i], net_mgr_hooks()->user_ctx);
+        }
+        if (accepted < count) {
+            /* UnACKed tail is offline now: lock live and re-drain it
+             * before any newer record uploads directly (T-06-01). */
+            sync_pipeline_trigger();
         }
     }
 }
@@ -177,27 +107,21 @@ static void task_net_manager(void *arg)
 
         if (s_need_got_ip_cb) {
             s_need_got_ip_cb = false;
-            if (s_hooks.on_got_ip != NULL) {
-                s_hooks.on_got_ip(s_hooks.user_ctx);
+            if (net_mgr_hooks()->on_got_ip != NULL) {
+                net_mgr_hooks()->on_got_ip(net_mgr_hooks()->user_ctx);
             }
         }
 
-        if (net_mode_ctrl_is_cloud_active() && !sync_engine_is_live_unlocked()) {
-            TickType_t now = xTaskGetTickCount();
-            if (s_need_history_sync ||
-                (now - s_last_sync_tick) >= pdMS_TO_TICKS(SYNC_RETRY_INTERVAL_MS)) {
-                s_need_history_sync = false;
-                s_last_sync_tick    = now;
-                (void)sync_engine_execute(net_mgr_http_upload_batch);
-            }
-        }
+        /* T-06-01: three-stage drain (trigger/backoff inside). */
+        sync_pipeline_poll(net_mode_ctrl_is_cloud_active(),
+                           net_mgr_http_upload_batch,
+                           esp_timer_get_time() / 1000LL);
 
         process_record_pipeline();
 
-        int64_t now_ms = esp_timer_get_time() / 1000LL;
-        net_mode_ctrl_process_button(board_btn_is_pressed(), now_ms);
-
-        vTaskDelay(pdMS_TO_TICKS(BTN_POLL_INTERVAL_MS));
+        /* Button sampling: main/button_controller task (T-06-02),
+         * so gestures stay live while this task drains/uploads. */
+        vTaskDelay(pdMS_TO_TICKS(NET_LOOP_INTERVAL_MS));
     }
 }
 
@@ -255,15 +179,6 @@ esp_err_t net_manager_init(void)
     return ESP_OK;
 }
 
-void net_manager_register_hooks(const net_manager_hooks_t *hooks)
-{
-    if (hooks != NULL) {
-        s_hooks = *hooks;
-    } else {
-        memset(&s_hooks, 0, sizeof(s_hooks));
-    }
-}
-
 esp_err_t net_manager_set_mode(net_mode_t mode)
 {
     return net_mode_ctrl_set_legacy_mode(mode);
@@ -283,8 +198,11 @@ esp_err_t net_manager_submit_record(const sensor_record_t *rec)
         xQueueSend(s_live_rec_queue, rec, 0) == pdTRUE) {
         return ESP_OK;
     }
-    if (s_hooks.on_offline_record != NULL) {
-        return s_hooks.on_offline_record(rec, s_hooks.user_ctx);
+    if (net_mgr_hooks()->on_offline_record != NULL) {
+        esp_err_t err = net_mgr_hooks()->on_offline_record(
+            rec, net_mgr_hooks()->user_ctx);
+        if (err == ESP_OK) sync_pipeline_trigger(); /* drain before live */
+        return err;
     }
     return ESP_ERR_NO_MEM;
 }

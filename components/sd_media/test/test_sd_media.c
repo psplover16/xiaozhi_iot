@@ -72,7 +72,8 @@ TEST_CASE("sd_media: degraded guard & conditional raw append/synced", "[sd_media
     sensor_record_t batch1[3] = {make_rec(10U), make_rec(11U), make_rec(12U)};
     if (!sd_media_is_mounted()) {
         TEST_ASSERT_EQUAL_UINT32(0U, sd_media_get_free_mb());
-        TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+        /* T-02-05：未插卡回 ESP_ERR_NOT_FOUND，資料保留於 EEPROM */
+        TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND,
                           sd_media_append_records(20261119U, batch1, 3U));
         TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, sd_media_purge_old_archives(100U));
         return;
@@ -99,4 +100,71 @@ TEST_CASE("sd_media: degraded guard & conditional raw append/synced", "[sd_media
     TEST_ASSERT_EQUAL(0, stat("/sdcard/logs/20991231.synced", &st));
     TEST_ASSERT_EQUAL(ESP_OK, sd_media_purge_old_archives(0U)); /* 不刪任何檔 */
     unlink("/sdcard/logs/20991231.synced");
+}
+
+TEST_CASE("sd_media T-02-05: same-day append preserves prefix, torn tail",
+          "[sd_media][t0205]")
+{
+    if (!sd_media_is_mounted()) (void)sd_media_init();
+    if (!sd_media_is_mounted()) return; /* 無卡路徑已由前一案例驗證 */
+    const uint32_t date = 20991230U;
+    unlink("/sdcard/logs/20991230.bin");
+    sensor_record_t b1[2] = {make_rec(20U), make_rec(21U)};
+    TEST_ASSERT_EQUAL(ESP_OK, sd_media_append_records(date, b1, 2U));
+    /* 模擬斷電殘尾 10 bytes：下次 append 截除殘尾、舊資料不覆寫 */
+    FILE *fp = fopen("/sdcard/logs/20991230.bin", "ab");
+    TEST_ASSERT_NOT_NULL(fp);
+    TEST_ASSERT_EQUAL_UINT32(10U, (uint32_t)fwrite("0123456789", 1U, 10U, fp));
+    fclose(fp);
+    sensor_record_t b2[1] = {make_rec(22U)};
+    TEST_ASSERT_EQUAL(ESP_OK, sd_media_append_records(date, b2, 1U));
+    struct stat st;
+    TEST_ASSERT_EQUAL(0, stat("/sdcard/logs/20991230.bin", &st));
+    TEST_ASSERT_EQUAL_INT32(3 * 32, (int32_t)st.st_size);
+    fp = fopen("/sdcard/logs/20991230.bin", "rb");
+    TEST_ASSERT_NOT_NULL(fp);
+    sensor_record_t out[3];
+    TEST_ASSERT_EQUAL_UINT32(3U, (uint32_t)fread(out, 32U, 3U, fp));
+    fclose(fp);
+    for (uint16_t i = 0; i < 3U; i++) {
+        TEST_ASSERT_EQUAL_UINT16(20U + i, out[i].seq_id);
+        TEST_ASSERT_TRUE(sensor_record_crc32_valid(&out[i]));
+    }
+    unlink("/sdcard/logs/20991230.bin");
+}
+
+TEST_CASE("sd_media T-02-06: KEEP suffix collision, DELETE, bad action",
+          "[sd_media][t0206]")
+{
+    /* 非法 action 與掛載狀態無關：一律拒絕且不處置 */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, sd_media_handle_sync_complete(
+                          20991229U, (sd_sync_action_t)99, 0U));
+    if (!sd_media_is_mounted()) (void)sd_media_init();
+    if (!sd_media_is_mounted()) return;
+    const uint32_t date = 20991229U;
+    unlink("/sdcard/logs/20991229.bin");
+    unlink("/sdcard/logs/20991229.synced");
+    unlink("/sdcard/logs/20991229_2.synced");
+    sensor_record_t b1[1] = {make_rec(30U)};
+    TEST_ASSERT_EQUAL(ESP_OK, sd_media_append_records(date, b1, 1U));
+    TEST_ASSERT_EQUAL(ESP_OK, sd_media_handle_sync_complete(
+                          date, SD_SYNC_ACTION_KEEP, 32U));
+    sensor_record_t b2[2] = {make_rec(31U), make_rec(32U)};
+    TEST_ASSERT_EQUAL(ESP_OK, sd_media_append_records(date, b2, 2U));
+    /* 同日第二次 KEEP：_2.synced，不覆寫第一份備份 */
+    TEST_ASSERT_EQUAL(ESP_OK, sd_media_handle_sync_complete(
+                          date, SD_SYNC_ACTION_KEEP, 64U));
+    struct stat st;
+    TEST_ASSERT_EQUAL(0, stat("/sdcard/logs/20991229.synced", &st));
+    TEST_ASSERT_EQUAL_INT32(32, (int32_t)st.st_size);
+    TEST_ASSERT_EQUAL(0, stat("/sdcard/logs/20991229_2.synced", &st));
+    TEST_ASSERT_EQUAL_INT32(64, (int32_t)st.st_size);
+    /* DELETE 模式：只刪 .bin，既有 .synced 備份不動 */
+    TEST_ASSERT_EQUAL(ESP_OK, sd_media_append_records(date, b1, 1U));
+    TEST_ASSERT_EQUAL(ESP_OK, sd_media_handle_sync_complete(
+                          date, SD_SYNC_ACTION_DELETE, 32U));
+    TEST_ASSERT_TRUE(stat("/sdcard/logs/20991229.bin", &st) != 0);
+    TEST_ASSERT_EQUAL(0, stat("/sdcard/logs/20991229.synced", &st));
+    unlink("/sdcard/logs/20991229.synced");
+    unlink("/sdcard/logs/20991229_2.synced");
 }

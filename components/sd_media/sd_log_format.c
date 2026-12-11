@@ -13,6 +13,23 @@ bool sd_log_date_valid(uint32_t d)
     return day <= max_day;
 }
 
+uint32_t sd_log_date_utc8_from_unix(uint32_t unix_ts)
+{
+    /* civil-from-days（Howard Hinnant 演算法），UTC+8 固定偏移。 */
+    int64_t days = (int64_t)((unix_ts + 8U * 3600U) / 86400U);
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    uint32_t doe = (uint32_t)(z - era * 146097);
+    uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t y = (int64_t)yoe + era * 400;
+    uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    uint32_t mp = (5 * doy + 2) / 153;
+    uint32_t d = doy - (153 * mp + 2) / 5 + 1;
+    uint32_t m = mp < 10U ? mp + 3U : mp - 9U;
+    if (m <= 2U) y++;
+    return (uint32_t)y * 10000U + m * 100U + d;
+}
+
 static bool parse_date_prefix(const char *name, uint32_t *out_date)
 {
     if (name == NULL) return false;

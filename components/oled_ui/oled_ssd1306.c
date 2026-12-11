@@ -100,7 +100,7 @@ static const uint8_t *lookup_glyph(char c)
     return s_fallback_glyph;
 }
 
-static inline void fb_set_pixel(uint8_t x, uint8_t y, bool on)
+void oled_fb_set_pixel(uint8_t x, uint8_t y, bool on)
 {
     if (x >= OLED_WIDTH || y >= OLED_HEIGHT) {
         return;
@@ -238,7 +238,7 @@ void oled_fb_fill_rect(uint8_t x, uint8_t y, uint8_t w, uint8_t h, bool on)
 
     for (uint16_t py = y; py < y_end; py++) {
         for (uint16_t px = x; px < x_end; px++) {
-            fb_set_pixel((uint8_t)px, (uint8_t)py, on);
+            oled_fb_set_pixel((uint8_t)px, (uint8_t)py, on);
         }
     }
 }
@@ -263,12 +263,12 @@ void oled_fb_draw_char(uint8_t x, uint8_t y, char c, bool invert)
             if (invert) {
                 pixel_on = !pixel_on;
             }
-            fb_set_pixel((uint8_t)(x + col_idx), (uint8_t)(y + row), pixel_on);
+            oled_fb_set_pixel((uint8_t)(x + col_idx), (uint8_t)(y + row), pixel_on);
         }
     }
 
     for (uint8_t row = 0; row < 7; row++) {
-        fb_set_pixel((uint8_t)(x + 5), (uint8_t)(y + row), invert);
+        oled_fb_set_pixel((uint8_t)(x + 5), (uint8_t)(y + row), invert);
     }
 }
 

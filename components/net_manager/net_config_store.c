@@ -12,6 +12,7 @@
 #include "freertos/semphr.h"
 #include "nvs.h"
 #include "esp_log.h"
+#include "esp_system.h"
 
 static const char *TAG = "net_cfg_store";
 
@@ -193,4 +194,34 @@ void net_config_store_init(void)
 void net_mgr_get_config_copy(sys_config_t *out_cfg)
 {
     net_manager_get_config_copy(out_cfg);
+}
+
+/* G-09 factory reset: erase only the sys_config namespace and restart.
+ * Sensor records (EEPROM/SD), the synced watermark and the eFuse-MAC
+ * Device ID are deliberately untouched (data-safety red line). After
+ * reboot the defaults have no SSID, so first-setup AP auto-opens with
+ * no idle timeout. Power loss mid-erase leaves an invalid/absent blob,
+ * which boot already rebuilds as defaults. Does not return. */
+esp_err_t net_mgr_factory_reset(void)
+{
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(NVS_NAMESPACE_CFG, NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_erase_all(nvs);
+        if (err == ESP_OK) {
+            err = nvs_commit(nvs);
+        }
+        nvs_close(nvs);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Factory reset NVS erase failed: %s", esp_err_to_name(err));
+        return err; /* do not restart into a half-known state */
+    }
+    lock_cfg();
+    sys_config_load_defaults(&s_cfg);
+    s_loaded = true;
+    unlock_cfg();
+    ESP_LOGW(TAG, "Factory reset: config erased, restarting");
+    esp_restart();
+    return ESP_OK; /* unreachable */
 }

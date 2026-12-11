@@ -15,6 +15,7 @@
         Xiaozhi IoT 即時監控
       </h1>
       <span class="badge" id="st_mode">讀取中...</span>
+      <a href="/dashboard">即時儀表板</a>
     </div>
 
     <div class="env-grid">
@@ -100,20 +101,64 @@
       </div>
       <div class="field">
         <label for="wifi_pass">Wi-Fi 密碼（8~63 字元，留空則不修改）</label>
-        <input id="wifi_pass" type="password" name="wifi_pass" maxlength="63" placeholder="留空維持原密碼">
+        <input id="wifi_pass" type="password" name="wifi_pass" maxlength="63" placeholder="留空維持原密碼" autocomplete="new-password">
+        <label class="chk"><input id="clear_wifi_pass" type="checkbox" name="clear_wifi_pass" value="1"> 清除已儲存的 Wi-Fi 密碼（開放網路）</label>
       </div>
       <div class="field">
-        <label for="server_url">雲端伺服器 URL（http/https/ws/wss）</label>
+        <label for="device_id">Device ID（唯讀，由 eFuse MAC 產生）</label>
+        <input id="device_id" readonly disabled aria-readonly="true">
+      </div>
+      <div class="field">
+        <label for="server_url">API Base URL（僅 http/https，可留空）</label>
         <input id="server_url" name="server_url" maxlength="127" placeholder="http://192.168.1.100:8080">
+      </div>
+      <div class="field">
+        <label for="cloud_token">Cloud Token（最多 127 字元，留空則不修改）</label>
+        <input id="cloud_token" type="password" name="cloud_token" maxlength="127" placeholder="留空維持原 Token" autocomplete="new-password">
+        <label class="chk"><input id="clear_token" type="checkbox" name="clear_token" value="1"> 清除已儲存的 Token</label>
       </div>
       <div class="row2">
         <div class="field">
-          <label for="sample_interval_sec">採樣週期（5~3600 秒）</label>
-          <input id="sample_interval_sec" type="number" name="sample_interval_sec" min="5" max="3600" required>
+          <label for="cloud_enabled">雲端上傳</label>
+          <select id="cloud_enabled" name="cloud_enabled">
+            <option value="1">開啟</option><option value="0">關閉</option>
+          </select>
         </div>
         <div class="field">
-          <label for="psram_window_hours">PSRAM 統計視窗（1~24 小時）</label>
-          <input id="psram_window_hours" type="number" name="psram_window_hours" min="1" max="24" required>
+          <label for="wifi_enabled">Wi-Fi</label>
+          <select id="wifi_enabled" name="wifi_enabled">
+            <option value="1">開啟</option><option value="0">關閉</option>
+          </select>
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label for="ntp_server">NTP 伺服器</label>
+          <input id="ntp_server" name="ntp_server" maxlength="63" required>
+        </div>
+        <div class="field">
+          <label for="timezone_offset">時區偏移（-12~14）</label>
+          <input id="timezone_offset" type="number" name="timezone_offset" min="-12" max="14" required>
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label for="sht41_interval_sec">SHT41 間隔（5~3600 秒）</label>
+          <input id="sht41_interval_sec" type="number" name="sht41_interval_sec" min="5" max="3600" required>
+        </div>
+        <div class="field">
+          <label for="gy30_interval_sec">GY-30 間隔（5~3600 秒）</label>
+          <input id="gy30_interval_sec" type="number" name="gy30_interval_sec" min="5" max="3600" required>
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label>SGP41 採樣間隔：1 秒（固定）</label>
+          <input value="1" readonly disabled aria-readonly="true">
+        </div>
+        <div class="field">
+          <label for="log_interval_sec">歸檔週期（10~3600 秒）</label>
+          <input id="log_interval_sec" type="number" name="log_interval_sec" min="10" max="3600" required>
         </div>
       </div>
       <div class="row2">
@@ -122,11 +167,62 @@
           <input id="eeprom_warn_pct" type="number" name="eeprom_warn_pct" min="50" max="95" required>
         </div>
         <div class="field">
-          <label for="sd_warn_free_mb">SD 卡剩餘警告（50~1000 MB）</label>
-          <input id="sd_warn_free_mb" type="number" name="sd_warn_free_mb" min="50" max="1000" required>
+          <label for="sd_sync_action">SD 同步後留存</label>
+          <select id="sd_sync_action" name="sd_sync_action">
+            <option value="1">保留備份</option><option value="0">同步後刪除</option>
+          </select>
         </div>
       </div>
+      <div class="row2">
+        <div class="field">
+          <label for="sd_warn_free_mb">SD 剩餘警告（50~1000 MB）</label>
+          <input id="sd_warn_free_mb" type="number" name="sd_warn_free_mb" min="50" max="1000" required>
+        </div>
+        <div class="field">
+          <label for="psram_window_hours">PSRAM 統計視窗（1~24 小時）</label>
+          <input id="psram_window_hours" type="number" name="psram_window_hours" min="1" max="24" required>
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label for="system_volume">音量（0~100 %）</label>
+          <input id="system_volume" type="number" name="system_volume" min="0" max="100" required>
+        </div>
+        <div class="field">
+          <label for="record_max_minutes">錄音上限（1~120 分鐘）</label>
+          <input id="record_max_minutes" type="number" name="record_max_minutes" min="1" max="120" required>
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label for="sgp41_voc_warn">VOC 警戒（1~500）</label>
+          <input id="sgp41_voc_warn" type="number" name="sgp41_voc_warn" min="1" max="500" required>
+        </div>
+        <div class="field">
+          <label for="sgp41_nox_warn">NOx 警戒（1~500）</label>
+          <input id="sgp41_nox_warn" type="number" name="sgp41_nox_warn" min="1" max="500" required>
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label for="sgp41_warn_sound_en">SGP41 警示音</label>
+          <select id="sgp41_warn_sound_en" name="sgp41_warn_sound_en">
+            <option value="1">開啟</option><option value="0">關閉</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="sgp41_warn_cooldown_min">警示音冷卻（0~1440 分鐘）</label>
+          <input id="sgp41_warn_cooldown_min" type="number" name="sgp41_warn_cooldown_min" min="0" max="1440" required>
+        </div>
+      </div>
+      <div class="field">
+        <label for="auto_dimming_en">OLED 自動調光</label>
+        <select id="auto_dimming_en" name="auto_dimming_en">
+          <option value="1">開啟</option><option value="0">關閉</option>
+        </select>
+      </div>
       <button type="submit" class="btn">儲存設定至 NVS</button>
+      <button type="button" class="btn" id="btn_test_conn">測試連線（需先儲存）</button>
     </form>
   </div>
 </div>

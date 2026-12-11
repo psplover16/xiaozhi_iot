@@ -2,6 +2,10 @@ idf_component_register(
     SRCS
         "test_audio_engine.c"
         "test_sr_engine.c"
+        "test_audio_tts.c"
+        "test_phase3_audio.c"
+        "test_local_recorder.c"
+        "test_phase6_stress.c"
     INCLUDE_DIRS
         "."
     REQUIRES

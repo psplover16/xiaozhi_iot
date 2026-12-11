@@ -1,5 +1,5 @@
 #include "net_manager_priv.h"
-
+#include "cloud_proto_core.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -10,9 +10,9 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_crt_bundle.h"
 
 static const char *TAG = "voice_cloud";
-
 #define SPEECH_QUEUE_LEN        4U
 #define VOICE_CLOUD_TASK_STACK  8192U
 #define VOICE_CLOUD_TASK_PRIO   4U
@@ -20,7 +20,6 @@ static const char *TAG = "voice_cloud";
 #define VOICE_TTS_MAX_BYTES     (256U * 1024U)
 #define VOICE_UPLOAD_CHUNK_SIZE 2048U
 #define VOICE_READ_CHUNK_SIZE   2048U
-
 typedef struct {
     const int16_t *pcm_data;
     size_t         pcm_bytes;
@@ -48,51 +47,6 @@ bool net_manager_is_voice_stream_aborted(void)
     return atomic_load(&s_abort_flag);
 }
 
-esp_err_t voice_cloud_build_endpoint(const char *base_url, const char *subpath,
-                                     char *out_url, size_t out_len)
-{
-    if (base_url == NULL || subpath == NULL || out_url == NULL || out_len == 0U) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    bool valid_scheme = (strncmp(base_url, "http://", 7) == 0) ||
-                        (strncmp(base_url, "https://", 8) == 0);
-    if (!valid_scheme) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    size_t blen = strlen(base_url);
-    while (blen > 0U && base_url[blen - 1U] == '/') {
-        blen--;
-    }
-
-    int written = (subpath[0] == '/')
-                      ? snprintf(out_url, out_len, "%.*s%s", (int)blen, base_url, subpath)
-                      : snprintf(out_url, out_len, "%.*s/%s", (int)blen, base_url, subpath);
-
-    if (written < 0 || (size_t)written >= out_len) {
-        return ESP_ERR_INVALID_SIZE;
-    }
-    return ESP_OK;
-}
-
-esp_err_t voice_cloud_format_stream_headers(uint32_t sample_rate_hz,
-                                            char *out_rate, size_t rate_len,
-                                            char *out_channels, size_t ch_len,
-                                            char *out_bits, size_t bits_len)
-{
-    if (sample_rate_hz == 0U || out_rate == NULL || out_channels == NULL || out_bits == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (rate_len < 8U || ch_len < 4U || bits_len < 4U) {
-        return ESP_ERR_INVALID_SIZE;
-    }
-    snprintf(out_rate, rate_len, "%lu", (unsigned long)sample_rate_hz);
-    snprintf(out_channels, ch_len, "%u", (unsigned)VOICE_CLOUD_CHANNELS);
-    snprintf(out_bits, bits_len, "16");
-    return ESP_OK;
-}
-
 static esp_err_t stream_speech_and_receive_tts(const speech_upload_req_t *req)
 {
     if (should_abort_stream()) {
@@ -103,8 +57,15 @@ static esp_err_t stream_speech_and_receive_tts(const speech_upload_req_t *req)
     sys_config_t cfg;
     net_mgr_get_config_copy(&cfg);
 
-    char endpoint[160];
-    esp_err_t err = voice_cloud_build_endpoint(cfg.server_url, "/voice/chat",
+    /* G-06A: same Base URL/Token rules as records upload. */
+    if (cloud_check_eligible(cfg.cloud_enabled != 0U, cfg.server_url,
+                             cfg.cloud_token) != CLOUD_ELIGIBLE) {
+        ESP_LOGW(TAG, "雲端未就緒（關閉/URL/Token），不上傳語音");
+        return ESP_ERR_INVALID_STATE;
+    }
+    char endpoint[192];
+    esp_err_t err = voice_cloud_build_endpoint(cfg.server_url,
+                                               CLOUD_VOICE_PATH,
                                                endpoint, sizeof(endpoint));
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "未設定有效 HTTP(S) Server URL，無法上傳語音");
@@ -119,9 +80,10 @@ static esp_err_t stream_speech_and_receive_tts(const speech_upload_req_t *req)
     }
 
     esp_http_client_config_t http_cfg = {
-        .url        = endpoint,
-        .method     = HTTP_METHOD_POST,
-        .timeout_ms = VOICE_HTTP_TIMEOUT_MS,
+        .url               = endpoint,
+        .method            = HTTP_METHOD_POST,
+        .timeout_ms        = VOICE_HTTP_TIMEOUT_MS,
+        .crt_bundle_attach = esp_crt_bundle_attach,
     };
 
     esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
@@ -138,7 +100,13 @@ static esp_err_t stream_speech_and_receive_tts(const speech_upload_req_t *req)
                                             ch_hdr, sizeof(ch_hdr),
                                             bits_hdr, sizeof(bits_hdr));
 
-    esp_http_client_set_header(client, "Content-Type", "application/octet-stream");
+    /* G-06A/G-07: Token + device id + raw-PCM headers. */
+    char auth[160];
+    snprintf(auth, sizeof(auth), "Bearer %s", cfg.cloud_token);
+    esp_http_client_set_header(client, "Authorization", auth);
+    memset(auth, 0, sizeof(auth));
+    esp_http_client_set_header(client, "X-Device-Id", cloud_device_id());
+    esp_http_client_set_header(client, "Content-Type", CLOUD_VOICE_CTYPE);
     esp_http_client_set_header(client, "X-Sample-Rate", rate_hdr);
     esp_http_client_set_header(client, "X-Channels", ch_hdr);
     esp_http_client_set_header(client, "X-Bits-Per-Sample", bits_hdr);
@@ -173,11 +141,18 @@ static esp_err_t stream_speech_and_receive_tts(const speech_upload_req_t *req)
     }
 
     size_t rx_total = 0U;
+    char tts_content_type[64] = {0}; /* G-07：實際回應 type，不假設 mpeg */
+    bool tts_truncated = false;
     if (err == ESP_OK && !aborted) {
         if (should_abort_stream()) {
             aborted = true;
         } else {
             (void)esp_http_client_fetch_headers(client);
+            char *ct = NULL;
+            if (esp_http_client_get_header(client, "Content-Type", &ct) == ESP_OK &&
+                ct != NULL) {
+                strncpy(tts_content_type, ct, sizeof(tts_content_type) - 1U);
+            }
             int status = esp_http_client_get_status_code(client);
             if (status >= 200 && status < 300) {
                 while (rx_total < VOICE_TTS_MAX_BYTES) {
@@ -201,6 +176,12 @@ static esp_err_t stream_speech_and_receive_tts(const speech_upload_req_t *req)
                     }
                     rx_total += (size_t)r;
                 }
+                if (err == ESP_OK && rx_total == VOICE_TTS_MAX_BYTES) {
+                    char extra = 0;
+                    int r = esp_http_client_read(client, &extra, 1);
+                    if (r > 0) tts_truncated = true; /* >256KB 明確錯誤 */
+                    else if (r < 0) err = ESP_FAIL;
+                }
             } else {
                 ESP_LOGW(TAG, "雲端語音回應異常 HTTP %d", status);
                 err = ESP_FAIL;
@@ -220,10 +201,15 @@ static esp_err_t stream_speech_and_receive_tts(const speech_upload_req_t *req)
         return ESP_ERR_INVALID_STATE;
     }
 
-    if (err == ESP_OK && rx_total > 0U) {
-        ESP_LOGI(TAG, "已接收雲端 1-Ch TTS 回覆 (%u Bytes)，交由播報 Hook",
-                 (unsigned)rx_total);
-        net_mgr_notify_tts_ready(tts_buf, rx_total, "audio/mpeg");
+    if (tts_truncated) {
+        ESP_LOGW(TAG, "雲端 TTS 超過 256KB 上限，拒絕截斷播放");
+        err = ESP_ERR_INVALID_SIZE;
+    } else if (err == ESP_OK && rx_total > 0U) {
+        ESP_LOGI(TAG, "已接收雲端 TTS 回覆 (%u Bytes, %s)，交由播報 Hook",
+                 (unsigned)rx_total,
+                 tts_content_type[0] ? tts_content_type : "(no content-type)");
+        net_mgr_notify_tts_ready(tts_buf, rx_total,
+                                 tts_content_type[0] ? tts_content_type : NULL);
     } else if (err == ESP_OK) {
         err = ESP_ERR_INVALID_RESPONSE;
     }

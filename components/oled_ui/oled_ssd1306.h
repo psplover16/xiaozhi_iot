@@ -21,6 +21,7 @@ esp_err_t      oled_ssd1306_flush(void);
 const uint8_t *oled_ssd1306_get_framebuffer(void);
 
 void           oled_fb_clear(void);
+void           oled_fb_set_pixel(uint8_t x, uint8_t y, bool on); /* clipped */
 void           oled_fb_fill_rect(uint8_t x, uint8_t y, uint8_t w, uint8_t h, bool on);
 void           oled_fb_draw_hline(uint8_t x, uint8_t y, uint8_t w, bool on);
 void           oled_fb_draw_char(uint8_t x, uint8_t y, char c, bool invert);

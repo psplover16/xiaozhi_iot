@@ -144,12 +144,30 @@
       if (!r.ok) return;
       const d = await r.json();
       $('wifi_ssid').value = d.wifi_ssid || '';
+      $('wifi_pass').value = '';
       $('wifi_pass').placeholder = d.has_pass ? '已設定密碼（留空則不修改）' : '開放網路或輸入 8~63 字元密碼';
+      $('device_id').value = d.device_id || '';
       $('server_url').value = d.server_url || '';
-      $('sample_interval_sec').value = d.sample_interval_sec;
-      $('psram_window_hours').value = d.psram_window_hours;
+      $('cloud_token').value = '';
+      $('cloud_token').placeholder = d.has_token ? '已設定 Token（留空則不修改）' : '尚未設定 Token';
+      $('cloud_enabled').value = d.cloud_enabled ? '1' : '0';
+      $('wifi_enabled').value = d.wifi_enabled ? '1' : '0';
+      $('ntp_server').value = d.ntp_server || '';
+      $('timezone_offset').value = d.timezone_offset;
+      $('sht41_interval_sec').value = d.sht41_interval_sec;
+      $('gy30_interval_sec').value = d.gy30_interval_sec;
+      $('log_interval_sec').value = d.log_interval_sec;
       $('eeprom_warn_pct').value = d.eeprom_warn_pct;
+      $('sd_sync_action').value = String(d.sd_sync_action);
       $('sd_warn_free_mb').value = d.sd_warn_free_mb;
+      $('psram_window_hours').value = d.psram_window_hours;
+      $('system_volume').value = d.system_volume;
+      $('record_max_minutes').value = d.record_max_minutes;
+      $('sgp41_voc_warn').value = d.sgp41_voc_warn;
+      $('sgp41_nox_warn').value = d.sgp41_nox_warn;
+      $('sgp41_warn_sound_en').value = d.sgp41_warn_sound_en ? '1' : '0';
+      $('sgp41_warn_cooldown_min').value = d.sgp41_warn_cooldown_min;
+      $('auto_dimming_en').value = d.auto_dimming_en ? '1' : '0';
     } catch (_) {}
   }
 
@@ -191,6 +209,8 @@
   $('cfgForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const body = new URLSearchParams(new FormData(ev.target));
+    body.set('clear_token', $('clear_token').checked ? '1' : '0');
+    body.set('clear_wifi_pass', $('clear_wifi_pass').checked ? '1' : '0');
     try {
       const r = await fetchWithTimeout('/save', {
         method: 'POST',
@@ -202,6 +222,9 @@
         showFormMsg(true, '設定已成功寫入 NVS！');
         showToast('設定已儲存', 'ok');
         $('wifi_pass').value = '';
+        $('cloud_token').value = '';
+        $('clear_token').checked = false;
+        $('clear_wifi_pass').checked = false;
         loadConfig();
         loadStatus();
       } else {
@@ -209,6 +232,17 @@
       }
     } catch (_) {
       showFormMsg(false, '網路連線中斷，請確認裝置熱點狀態');
+    }
+  });
+
+  $('btn_test_conn').addEventListener('click', async () => {
+    try {
+      const r = await fetchWithTimeout('/api/test_connection',
+        { method: 'POST' }, 3000);
+      const d = await r.json();
+      showFormMsg(Boolean(d.ok), d.msg || '測試連線無回應');
+    } catch (_) {
+      showFormMsg(false, '測試連線請求失敗（熱點可能已關閉）');
     }
   });
 

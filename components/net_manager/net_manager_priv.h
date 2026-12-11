@@ -1,6 +1,7 @@
 #pragma once
 
 #include "net_manager.h"
+#include <stdatomic.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,14 +33,32 @@ void      net_mgr_notify_tts_ready(const uint8_t *data, size_t len,
 bool      net_mgr_is_audio_busy(void);
 esp_err_t net_mgr_get_sys_status(sys_status_snapshot_t *out_status);
 esp_err_t net_mgr_exec_ctrl_cmd(ctrl_cmd_id_t cmd);
-void      net_mgr_trigger_history_sync(void);
-esp_err_t net_mgr_http_upload_batch(const sensor_record_t *batch, size_t count);
+void      sync_pipeline_poll(bool cloud_active,
+                              sync_upload_batch_fn upload_fn, int64_t now_ms);
+esp_err_t net_mgr_http_upload_batch(const sensor_record_t *batch, size_t count,
+                                    size_t *out_accepted);
+
+/* Shared Wi-Fi transition state (net_wifi_apply.c owns the instance) */
+typedef struct {
+    atomic_int    wifi_state;
+    atomic_bool   wifi_dirty;
+    bool          mdns_started;
+    bool          wifi_started;
+    bool          sta_reconfig;
+    ap_sta_link_t sta_link;
+    uint8_t       sta_retry_cnt;
+    int           suppress_disconnect;
+    char          last_ip[20];
+} net_mode_state_t;
+net_mode_state_t *net_mode_state(void);
+void net_mode_ctrl_apply_transition(void);
+void net_mode_ctrl_ensure_web_mdns(void);
+void net_mode_ctrl_notify_sta_mode(const sys_config_t *cfg);
 
 /* net_mode_ctrl.c / net_switch.c 開關狀態機（權威值在 sys_config_t）與 mDNS 介面 */
-void       net_mode_ctrl_init(bool force_ap_setup);
+void       net_mode_ctrl_init(bool boot_btn_pressed);
 void       net_mode_ctrl_poll(void);
-void       net_button_init(bool wait_boot_release);
-void       net_mode_ctrl_process_button(bool is_pressed, int64_t now_ms);
+void       net_button_init(bool boot_pressed);
 void       net_mode_ctrl_force_ap_setup(void);
 void       net_mode_ctrl_on_sta_start(void);
 void       net_mode_ctrl_on_sta_disconnected(void);
@@ -47,6 +66,22 @@ void       net_mode_ctrl_on_got_ip(const char *ip_str);
 void       net_mode_ctrl_on_config_saved(const sys_config_t *cfg);
 void       net_mode_ctrl_set_wifi_delayed(bool enabled, uint32_t delay_ms);
 bool       net_mode_ctrl_is_ap_mode(void);
+void       net_mode_ctrl_mark_dirty(void);
+void       net_mode_ctrl_refresh_state(void);
+bool       net_ap_wanted(bool has_ssid);
+bool       net_ap_is_running(void);
+void       net_ap_set_running(bool running);
+void       net_ap_clear(void);
+esp_err_t  net_ap_enter(bool first_setup);
+bool       net_ap_is_first_setup(void);
+void       net_ap_note_user_activity(void);
+void       net_ap_exit_after_save(void);
+void       net_ap_poll(void);
+void       net_mgr_notify_barge_in(void);
+void       net_mgr_request_factory_reset(void);
+esp_err_t  net_mgr_factory_reset(void);
+const net_manager_hooks_t *net_mgr_hooks(void);
+void       net_mgr_flag_got_ip(void);
 bool       net_mode_ctrl_is_cloud_active(void);
 esp_err_t  net_mode_ctrl_set_legacy_mode(net_mode_t mode);
 net_mode_t net_mode_ctrl_get_legacy_mode(void);

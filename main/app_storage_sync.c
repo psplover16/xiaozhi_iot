@@ -49,6 +49,9 @@ void app_storage_refresh_alert_flags(uint8_t eeprom_flags)
     }
     s_alert_flags = flags;
     oled_ui_set_alert_flags(s_alert_flags);
+    /* T-04-04: Sync count uses the same unsynced判定 as G-03/G-05. */
+    oled_ui_set_sync_pending(eeprom_bb_get_unsynced_count());
+    oled_ui_set_sd_present(sd_media_is_mounted());
 }
 
 void app_storage_on_sensor_record(const sensor_record_t *rec)
@@ -71,6 +74,11 @@ void app_storage_on_sensor_record(const sensor_record_t *rec)
     }
 
     oled_ui_update_sensor(rec, &stats);
+    {   /* T-04-06/G-08: live cache drives bottom page + warning eval */
+        sensor_live_cache_t live;
+        if (sensor_hub_get_live_cache(&live) == ESP_OK)
+            oled_ui_update_live(&live);
+    }
     oled_ui_adjust_contrast_by_lux(rec->lux);
 
     (void)net_manager_submit_record(rec);

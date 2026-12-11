@@ -7,6 +7,7 @@
 #include "system_types.h"
 #include "audio_engine.h"
 #include "net_manager.h"
+#include "sensor_hub.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,12 +39,17 @@ bool      app_storage_get_latest_snapshot(sensor_record_t *out_rec, env_stats_t 
  * ============================================================================ */
 void      app_voice_on_audio_event(audio_event_t event, size_t pcm_bytes);
 void      app_voice_on_command(voice_cmd_id_t cmd);
+void      app_voice_on_tts_finished(audio_tts_finish_t result);
 esp_err_t app_voice_on_tts_ready(const uint8_t *audio_data, size_t audio_len,
                                  const char *content_type, void *ctx);
 esp_err_t app_voice_on_play_file(const char *filepath, void *ctx);
 bool      app_voice_is_audio_busy(void *ctx);
 esp_err_t app_voice_get_sys_status(sys_status_snapshot_t *out_status, void *ctx);
+void      app_voice_fill_audio_status(sys_status_snapshot_t *out_status);
 esp_err_t app_voice_exec_ctrl_cmd(ctrl_cmd_id_t cmd, void *ctx);
+/* G-08 (app_sgp41_warn.c) */
+void      app_sgp41_warn_init(const sys_config_t *cfg);
+void      app_sgp41_warn_apply_cfg(const sys_config_t *cfg);
 
 #ifdef __cplusplus
 }

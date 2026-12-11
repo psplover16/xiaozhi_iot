@@ -3,11 +3,14 @@
 #include "aec_ref.h"
 #include "board_bsp.h"
 #include "sd_media.h"
+#include "audio_barge_core.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
+#include <stdatomic.h>
+#include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -15,16 +18,11 @@
 
 #ifndef BOARD_PIN_I2S_SPK_BCLK
 #define BOARD_PIN_I2S_SPK_BCLK  15
-#endif
-#ifndef BOARD_PIN_I2S_SPK_LRC
 #define BOARD_PIN_I2S_SPK_LRC   16
-#endif
-#ifndef BOARD_PIN_I2S_SPK_DOUT
 #define BOARD_PIN_I2S_SPK_DOUT  7
 #endif
 
 #define AUDIO_PATH_MAX_LEN      128U
-#define TTS_DIR_PREFIX          "/sdcard/tts"
 #define TX_DMA_DESC_NUM         8
 #define TX_DMA_FRAME_NUM        160U  /* 8 * 160 = 1280 frames (80 ms @ 16kHz) */
 
@@ -33,34 +31,59 @@ typedef struct {
     SemaphoreHandle_t   tx_mutex;
     SemaphoreHandle_t   tx_done_sem;
     char                pending_path[AUDIO_PATH_MAX_LEN];
+    uint8_t            *pending_tts_buf; /* G-07 PSRAM TTS，NULL=檔案播放 */
+    size_t              pending_tts_len;
+    int                 pending_tts_fmt;
     volatile bool       tx_has_pending;
     volatile bool       tx_busy;
     volatile bool       tts_abort;
     volatile esp_err_t  last_play_err;
 
     uint32_t            tx_sample_rate;
-    uint8_t             volume_pct;
-    bool                muted;
-    uint16_t            gain_q15;
     bool                initialized;
 } audio_tx_ctx_t;
 
-static audio_tx_ctx_t s_tx = {
-    .tx_sample_rate = 16000U,
-    .volume_pct     = 80U,
-    .muted          = false,
-    .gain_q15       = 20971U, /* (80/100)^2 * 32768 */
-};
+static audio_tx_ctx_t s_tx = { .tx_sample_rate = 16000U };
+static _Atomic bool s_barge_in_flag = false;
+static const char *TAG = "audio_tx_ctrl";
 
-static void update_gain_q15(void)
+bool audio_tx_ctrl_tts_aborted(void) { return s_tx.tts_abort; }
+void audio_tx_ctrl_clear_tts_abort(void) { s_tx.tts_abort = false; }
+bool audio_engine_is_barge_in(void) { return atomic_load(&s_barge_in_flag); }
+
+bool audio_tx_ctrl_is_busy(void) { return s_tx.tx_busy; }
+
+/* 持 tx_mutex 呼叫：取出被取代的未播 TTS（呼叫端釋放+發 REPLACED） */
+static uint8_t *take_replaced_tts_locked(void)
 {
-    if (s_tx.muted || s_tx.volume_pct == 0U) {
-        s_tx.gain_q15 = 0U;
-    } else {
-        /* 感知對數近似曲線 (percent / 100)^2 轉 Q15 */
-        uint32_t v = s_tx.volume_pct;
-        s_tx.gain_q15 = (uint16_t)((v * v * 32768U) / 10000U);
+    uint8_t *old = s_tx.tx_has_pending ? s_tx.pending_tts_buf : NULL;
+    s_tx.pending_tts_buf = NULL;
+    s_tx.pending_tts_len = 0U;
+    return old;
+}
+
+void audio_engine_trigger_barge_in(void)
+{
+    int64_t t0_us = esp_timer_get_time();
+    uint8_t *replaced = NULL;
+    atomic_store(&s_barge_in_flag, true);
+    s_tx.tts_abort = true;
+    if (s_tx.tx_mutex != NULL &&
+        xSemaphoreTake(s_tx.tx_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        s_tx.tx_has_pending = false;
+        replaced = take_replaced_tts_locked();
+        xSemaphoreGive(s_tx.tx_mutex);
     }
+    if (replaced != NULL) {
+        free(replaced);
+        audio_tts_mem_notify_finished(AUDIO_TTS_FINISHED_ABORTED);
+    }
+    sd_media_stop_audio();          /* 播放迴圈下一 chunk 前退出 */
+    (void)audio_i2s_tx_disable_flush(); /* 立停 DMA，auto_clear 清 FIFO 殘留 */
+    aec_ref_flush();
+    int64_t elapsed_us = esp_timer_get_time() - t0_us;
+    if (!audio_barge_in_within_budget(elapsed_us))
+        ESP_LOGW(TAG, "barge-in took %lld us (>50ms budget)", (long long)elapsed_us);
 }
 
 static void task_audio_tx(void *arg)
@@ -79,13 +102,33 @@ static void task_audio_tx(void *arg)
             }
             strncpy(local_path, s_tx.pending_path, sizeof(local_path) - 1U);
             local_path[sizeof(local_path) - 1U] = '\0';
+            uint8_t *tts_buf = s_tx.pending_tts_buf;
+            size_t tts_len = s_tx.pending_tts_len;
+            int tts_fmt = s_tx.pending_tts_fmt;
+            s_tx.pending_tts_buf = NULL;
+            s_tx.pending_tts_len = 0U;
             s_tx.tx_has_pending = false;
             s_tx.tx_busy = true;
             xSemaphoreGive(s_tx.tx_mutex);
 
-            esp_err_t err = sd_media_play_audio(local_path);
+            esp_err_t err;
+            if (atomic_load(&s_barge_in_flag)) {
+                err = ESP_ERR_INVALID_STATE;
+            } else if (tts_buf != NULL) {
+                err = sd_media_play_audio_mem(tts_buf, tts_len,
+                                              (audio_format_t)tts_fmt);
+            } else {
+                err = sd_media_play_audio(local_path);
+            }
             s_tx.last_play_err = err;
             s_tx.tx_busy = false;
+            if (tts_buf != NULL) {
+                free(tts_buf);
+                audio_tts_mem_notify_finished(
+                    err == ESP_OK ? AUDIO_TTS_FINISHED_COMPLETED
+                    : err == ESP_ERR_INVALID_STATE ? AUDIO_TTS_FINISHED_ABORTED
+                                                   : AUDIO_TTS_FINISHED_ERROR);
+            }
             aec_ref_flush();
             xSemaphoreGive(s_tx.tx_done_sem);
         }
@@ -97,7 +140,6 @@ esp_err_t audio_tx_ctrl_init(void)
     if (s_tx.initialized) {
         return ESP_OK;
     }
-    update_gain_q15();
     s_tx.tx_mutex    = xSemaphoreCreateMutex();
     s_tx.tx_done_sem = xSemaphoreCreateBinary();
     if (!s_tx.tx_mutex || !s_tx.tx_done_sem) {
@@ -123,54 +165,11 @@ esp_err_t audio_tx_ctrl_start_task(void)
 
 void audio_engine_apply_volume_pcm(int16_t *pcm, size_t sample_count)
 {
-    if (pcm == NULL || sample_count == 0U) {
-        return;
-    }
-    uint16_t g = s_tx.gain_q15;
-    if (g == 0U) {
-        memset(pcm, 0, sample_count * sizeof(int16_t));
-    } else if (g != 32768U) {
-        for (size_t i = 0; i < sample_count; i++) {
-            int32_t scaled = ((int32_t)pcm[i] * (int32_t)g) >> 15;
-            if (scaled > 32767) {
-                scaled = 32767;
-            } else if (scaled < -32768) {
-                scaled = -32768;
-            }
-            pcm[i] = (int16_t)scaled;
-        }
-    }
+    if (pcm == NULL || sample_count == 0U) return;
+    audio_volume_apply_soft_clip(pcm, sample_count);
     /* 音量縮放後、緊貼 I2S TX DMA 寫入前一刻擷取立體聲交錯參考訊號 */
-    if (sample_count >= 2U) {
+    if (sample_count >= 2U)
         aec_ref_write(pcm, sample_count / 2U, s_tx.tx_sample_rate, 2U);
-    }
-}
-
-esp_err_t audio_engine_set_volume(uint8_t percent)
-{
-    s_tx.volume_pct = (percent > 100U) ? 100U : percent;
-    update_gain_q15();
-    return ESP_OK;
-}
-
-uint8_t audio_engine_adjust_volume(int8_t delta_percent)
-{
-    int32_t next = (int32_t)s_tx.volume_pct + (int32_t)delta_percent;
-    if (next < 0) next = 0;
-    if (next > 100) next = 100;
-    if (delta_percent > 0 && s_tx.muted) {
-        s_tx.muted = false;
-    }
-    s_tx.volume_pct = (uint8_t)next;
-    update_gain_q15();
-    return s_tx.volume_pct;
-}
-
-esp_err_t audio_engine_set_mute(bool mute)
-{
-    s_tx.muted = mute;
-    update_gain_q15();
-    return ESP_OK;
 }
 
 esp_err_t audio_engine_reconfig_tx_rate(uint32_t sample_rate)
@@ -228,17 +227,46 @@ esp_err_t audio_engine_play_file(const char *filepath)
 {
     if (!s_tx.initialized || filepath == NULL) return ESP_ERR_INVALID_ARG;
     if (s_tx.tx_task == NULL) return ESP_ERR_INVALID_STATE;
+    atomic_store(&s_barge_in_flag, false);
+    s_tx.tts_abort = false;
 
     if (sd_media_is_playing() || s_tx.tx_busy) {
         (void)audio_engine_stop_playback();
     }
     xSemaphoreTake(s_tx.tx_mutex, portMAX_DELAY);
+    uint8_t *replaced = take_replaced_tts_locked();
     strncpy(s_tx.pending_path, filepath, sizeof(s_tx.pending_path) - 1U);
     s_tx.pending_path[sizeof(s_tx.pending_path) - 1U] = '\0';
     s_tx.tx_has_pending = true;
     (void)xSemaphoreTake(s_tx.tx_done_sem, 0);
     xSemaphoreGive(s_tx.tx_mutex);
+    if (replaced != NULL) {
+        free(replaced);
+        audio_tts_mem_notify_finished(AUDIO_TTS_FINISHED_REPLACED);
+    }
+    xTaskNotifyGive(s_tx.tx_task);
+    return ESP_OK;
+}
 
+esp_err_t audio_tx_ctrl_queue_tts_mem(uint8_t *buf, size_t len, int fmt)
+{
+    if (!s_tx.initialized || buf == NULL || len == 0U)
+        return ESP_ERR_INVALID_ARG;
+    if (s_tx.tx_task == NULL) return ESP_ERR_INVALID_STATE;
+    atomic_store(&s_barge_in_flag, false);
+    s_tx.tts_abort = false;
+    xSemaphoreTake(s_tx.tx_mutex, portMAX_DELAY);
+    uint8_t *replaced = take_replaced_tts_locked();
+    s_tx.pending_tts_buf = buf;
+    s_tx.pending_tts_len = len;
+    s_tx.pending_tts_fmt = fmt;
+    s_tx.tx_has_pending = true;
+    (void)xSemaphoreTake(s_tx.tx_done_sem, 0);
+    xSemaphoreGive(s_tx.tx_mutex);
+    if (replaced != NULL) {
+        free(replaced);
+        audio_tts_mem_notify_finished(AUDIO_TTS_FINISHED_REPLACED);
+    }
     xTaskNotifyGive(s_tx.tx_task);
     return ESP_OK;
 }
@@ -256,9 +284,7 @@ esp_err_t audio_engine_play_file_sync(const char *filepath, uint32_t timeout_ms)
 
 esp_err_t audio_engine_stop_playback(void)
 {
-    s_tx.tts_abort = true;
-    sd_media_stop_audio();
-    aec_ref_flush();
+    audio_engine_trigger_barge_in();
 
     for (uint32_t elapsed = 0; elapsed < 50U; elapsed += 5U) {
         if (!sd_media_is_playing() && !s_tx.tx_busy) {
@@ -268,79 +294,4 @@ esp_err_t audio_engine_stop_playback(void)
         vTaskDelay(pdMS_TO_TICKS(5));
     }
     return (!sd_media_is_playing() && !s_tx.tx_busy) ? ESP_OK : ESP_ERR_TIMEOUT;
-}
-
-static esp_err_t play_tts_clip(const char *clip_name)
-{
-    if (s_tx.tts_abort) return ESP_ERR_INVALID_STATE;
-    char path[AUDIO_PATH_MAX_LEN];
-    snprintf(path, sizeof(path), "%s/%s.wav", TTS_DIR_PREFIX, clip_name);
-    return audio_engine_play_file_sync(path, 3000U);
-}
-
-static esp_err_t speak_int_0_to_100(int val)
-{
-    char digit_buf[8];
-    if (val < 0) {
-        esp_err_t e = play_tts_clip("minus");
-        if (e != ESP_OK) return e;
-        val = -val;
-    }
-    if (val >= 100) {
-        esp_err_t e = play_tts_clip("1");
-        if (e != ESP_OK) return e;
-        return play_tts_clip("100");
-    }
-    if (val < 10) {
-        snprintf(digit_buf, sizeof(digit_buf), "%d", val);
-        return play_tts_clip(digit_buf);
-    }
-    int tens = val / 10;
-    int ones = val % 10;
-    if (tens > 1) {
-        snprintf(digit_buf, sizeof(digit_buf), "%d", tens);
-        esp_err_t e = play_tts_clip(digit_buf);
-        if (e != ESP_OK) return e;
-    }
-    esp_err_t e = play_tts_clip("10");
-    if (e != ESP_OK) return e;
-    if (ones > 0) {
-        snprintf(digit_buf, sizeof(digit_buf), "%d", ones);
-        return play_tts_clip(digit_buf);
-    }
-    return ESP_OK;
-}
-
-esp_err_t audio_engine_speak_env_stats(const env_stats_t *stats)
-{
-    if (stats == NULL || stats->valid_count == 0U) return ESP_ERR_INVALID_ARG;
-    if (!sd_media_is_mounted()) return ESP_ERR_INVALID_STATE;
-
-    s_tx.tts_abort = false;
-    int temp_x10 = (int)lroundf(stats->temp_avg * 10.0f);
-    int temp_int = temp_x10 / 10;
-    int temp_dec = abs(temp_x10 % 10);
-
-    esp_err_t err = play_tts_clip("temp_is");
-    if (err != ESP_OK) return err;
-    err = speak_int_0_to_100(temp_int);
-    if (err != ESP_OK) return err;
-    if (temp_dec > 0) {
-        char dec_buf[4];
-        snprintf(dec_buf, sizeof(dec_buf), "%d", temp_dec);
-        err = play_tts_clip("point");
-        if (err != ESP_OK) return err;
-        err = play_tts_clip(dec_buf);
-        if (err != ESP_OK) return err;
-    }
-    err = play_tts_clip("deg_c");
-    if (err != ESP_OK) return err;
-
-    int humi_int = (int)lroundf(stats->humi_avg);
-    if (humi_int < 0) humi_int = 0;
-    if (humi_int > 100) humi_int = 100;
-
-    err = play_tts_clip("humi_is");
-    if (err != ESP_OK) return err;
-    return speak_int_0_to_100(humi_int);
 }

@@ -9,7 +9,12 @@
 #include "freertos/task.h"
 
 static const char *TAG = "eeprom_io";
-#define EEPROM_READ_CHUNK_BYTES 128U
+/* Sequential read chunk: 開機掃描以 512B/交易讀完整顆（64 交易，
+ * 較 128B 的 256 交易少 4 倍 overhead）；chunk 永不跨 32KB 尾端
+ * 回捲（read_bytes 邊界檢查），頁邊界對讀取無限制。400kHz 下
+ * 資料時間約 0.74s，<10ms 二分搜尋目標在 G-03 狀態機下不成立，
+ * 待硬體實測（見 eeprom_search.c 說明）。 */
+#define EEPROM_READ_CHUNK_BYTES 512U
 
 static esp_err_t default_write(uint16_t mem_addr, const uint8_t *data, size_t len)
 {

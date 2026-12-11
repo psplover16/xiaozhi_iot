@@ -18,7 +18,7 @@ typedef enum {
 
 typedef void (*sr_state_change_cb_t)(sr_listen_state_t new_state);
 
-// 初始化 ESP-AFE、載入 3MB model 分區之 WakeNet 與 MultiNet 並註冊預設漢語拼音指令表
+// 初始化 ESP-AFE、載入 model 分區（partitions.csv 0x300000）之 WakeNet 與 MultiNet 並註冊預設漢語拼音指令表
 esp_err_t         sr_engine_init(voice_cmd_callback_t cmd_cb, sr_state_change_cb_t state_cb);
 esp_err_t         sr_engine_start_tasks(void); // 啟動 Core 1 之 task_sr_feed 與 task_sr_detect
 sr_listen_state_t sr_engine_get_state(void);
@@ -33,7 +33,7 @@ esp_err_t         sr_dispatcher_speak_lux(uint32_t lux);
 esp_err_t         sr_dispatcher_speak_time(uint8_t hour, uint8_t minute);
 esp_err_t         sr_dispatcher_speak_storage_status(uint8_t alert_flags, uint16_t eeprom_pct, uint32_t sd_free_mb);
 
-// 純邏輯與測試驗證輔助函式（供 Phase 8 Unity 單元測試使用）
+// 純邏輯與測試驗證輔助函式（供 Unity 單元測試使用）
 size_t            sr_dispatcher_build_number_clips(float value, int decimal_places, char out_paths[][64], size_t max_clips);
 size_t            sr_engine_get_registered_cmd_count(void);
 voice_cmd_id_t    sr_engine_get_mapped_cmd(int mn_cmd_id);

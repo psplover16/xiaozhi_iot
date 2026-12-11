@@ -6,8 +6,12 @@ idf_component_register(
         "app_storage_flush.c"
         "app_media_voice.c"
         "app_sr_bridge.c"
+        "app_sgp41_warn.c"
+        "app_status.c"
+        "button_controller.c"
     INCLUDE_DIRS
         "."
+        "include"
     REQUIRES
         board_bsp
         psram_cache

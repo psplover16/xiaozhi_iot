@@ -1,10 +1,17 @@
 /**
  * @file eeprom_search.c
  * @brief G-03/T-02-03/T-02-04 開機搜尋與舊佈局判定。
- * 不採純二分搜尋：回收已處理 slot、損壞跳過與舊佈局使「有效前綴+
- * 空白後綴」假設不成立，誤判會覆寫未同步資料。改為有界全掃描
- * （1024 slot、512B chunk 讀），一次得出 write head、未同步數、
- * max seq、損壞位置；耗時待硬體驗證，不宣稱 <10ms。
+ * 不採純二分搜尋（T-02-03 規格三情境在此狀態機下不成立）：
+ * (1) Index0 無效 != 全空：舊佈局遷移抹除 header、端點損壞、或
+ *     回收寫入半截都使 slot0 無效而他處有未同步資料；
+ * (2) 有效前綴+空白後綴僅未寫滿一輪時成立，回收已處理 slot 後
+ *     有效區為環形旋轉、且混有損壞/封鎖 slot，二分探測無法分辨
+ *     損壞與空白、也無法得出未同步佇列與 watermark 分類；
+ * (3) Index0/1023 皆有效時 seq 斷層位置同樣受損壞/回收影響。
+ * 誤判端點會覆寫未同步資料，故改有界全掃描（1024 slot、512B
+ * chunk、64 次 sequential read），一次得出 write head、未同步
+ * 佇列、max (epoch,seq)、損壞/舊佈局判定；零固定頁磨損（唯讀）。
+ * 耗時以匯流排資料量為主，待硬體驗證，不宣稱 <10ms。
  * 損壞修復：僅寫入端點（max seq 下一 slot）或全空時唯一損壞 slot
  * 可覆寫修復；其餘損壞 slot 保留封鎖、警告，不當 record 上傳。
  * 舊佈局：XZST state 或 legacy sys_config（magic+CRC）可辨識時，
@@ -172,13 +179,19 @@ esp_err_t eeprom_scan_locked(void)
         }
         ESP_LOGW(TAG, "Legacy EEPROM layout recognized: header slots blocked, "
                       "%u unsynced records retained for transfer", c->queue_count);
-    } else if (c->corrupt_count > 0U && c->valid_count > 0U) {
-        c->unrecognized = true; /* 損壞非端點或外來資料：保留警告 */
+    } else if (c->corrupt_count > 0U) {
+        /* 損壞非端點或外來資料（含全晶片無有效紀錄）：保留+警告，
+         * 不得因 valid==0 就當空白晶片靜默使用/清除。 */
+        c->unrecognized = true;
     }
 
-    /* T-02-04 修復定位：端點損壞或全空唯一損壞可覆寫。 */
+    /* T-02-04 修復定位：寫入端點（max 下一 slot，含回收已處理
+     * slot 的半截寫入）損壞可覆寫；全空時 slot0 唯一損壞亦然。
+     * 舊佈局 header 區為 BLOCKED 不在此列，資料區端點損壞可修復，
+     * 否則 corrupt_count 永不歸零、遷移永遠無法完成（死結）。
+     * 其餘損壞 slot 保留封鎖：可能是未同步資料，禁止覆寫。 */
     uint16_t head = c->has_max ? (uint16_t)((c->max_slot + 1U) % EEPROM_MAX_RECORDS) : 0U;
-    if (!c->legacy_pending && c->slot_state[head] == SLOT_CORRUPT &&
+    if (c->slot_state[head] == SLOT_CORRUPT &&
         (c->has_max || c->corrupt_count == 1U)) {
         c->slot_state[head] = SLOT_REPAIR;
         c->corrupt_count--;

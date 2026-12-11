@@ -112,3 +112,29 @@ TEST_CASE("BSP: CRC32 IEEE 802.3 standard vector and boundary verification", "[b
     TEST_ASSERT_EQUAL_HEX32(0x00000000, board_calc_crc32(NULL, 10));
     TEST_ASSERT_EQUAL_HEX32(0x00000000, board_calc_crc32(test_vector, 0));
 }
+
+#include "time_sync_core.h"
+TEST_CASE("T-06-03 NTP server selection, TZ, epoch plausibility",
+          "[board_bsp]")
+{
+    time_sync_servers_t s = time_sync_select_servers("ntp.example.tw");
+    TEST_ASSERT_EQUAL_STRING("ntp.example.tw", s.primary);
+    TEST_ASSERT_EQUAL_STRING("pool.ntp.org", s.fallback);
+    s = time_sync_select_servers("");
+    TEST_ASSERT_EQUAL_STRING("time.stdtime.gov.tw", s.primary);
+    TEST_ASSERT_EQUAL_STRING("pool.ntp.org", s.fallback);
+    s = time_sync_select_servers(NULL);
+    TEST_ASSERT_EQUAL_STRING("time.stdtime.gov.tw", s.primary);
+    s = time_sync_select_servers("pool.ntp.org");
+    TEST_ASSERT_EQUAL_STRING("pool.ntp.org", s.primary);
+    TEST_ASSERT_EQUAL_STRING("time.stdtime.gov.tw", s.fallback);
+    char tz[16];
+    (void)time_sync_format_tz(8, tz, sizeof(tz));
+    TEST_ASSERT_EQUAL_STRING("UTC-8", tz); /* POSIX inverted = UTC+8 */
+    (void)time_sync_format_tz(-5, tz, sizeof(tz));
+    TEST_ASSERT_EQUAL_STRING("UTC+5", tz);
+    (void)time_sync_format_tz(0, tz, sizeof(tz));
+    TEST_ASSERT_EQUAL_STRING("UTC+0", tz);
+    TEST_ASSERT_TRUE(time_sync_epoch_plausible(1704067200LL));
+    TEST_ASSERT_FALSE(time_sync_epoch_plausible(0));
+}

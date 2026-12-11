@@ -14,15 +14,13 @@
 #include "sd_media.h"
 #include "oled_ui.h"
 #include "audio_engine.h"
+#include "voice_chat.h"
+#include "local_recorder.h"
 #include "net_manager.h"
 static const char *TAG = "app_voice";
-#define SD_CACHE_DIR            "/sdcard/cache"
-#define SD_TTS_REPLY_MP3        "/sdcard/cache/reply.mp3"
-#define SD_TTS_REPLY_WAV        "/sdcard/cache/reply.wav"
 #define SD_WAKE_WAV_PATH        "/sdcard/tts_offline/wake.wav"
 #define SD_DEFAULT_MUSIC_MP3    "/sdcard/music/daoxiang.mp3"
 #define SD_DEFAULT_MUSIC_WAV    "/sdcard/music/daoxiang.wav"
-#define SD_VOICE_MUTEX_WAIT_MS  1000U
 #define AUDIO_RX_SAMPLE_RATE_HZ 16000U
 static atomic_bool   s_is_muted         = false;
 static atomic_bool   s_is_music_playing = false;
@@ -47,26 +45,11 @@ bool app_voice_is_audio_busy(void *ctx)
     (void)ctx;
     return atomic_load(&s_is_music_playing) || atomic_load(&s_is_speaking);
 }
-esp_err_t app_voice_get_sys_status(sys_status_snapshot_t *out_status, void *ctx)
+/* Audio/err slice of the status snapshot; sensor/live slice is filled
+ * by app_status.c (T-05-05 split, this file was near the 300-line cap). */
+void app_voice_fill_audio_status(sys_status_snapshot_t *out_status)
 {
-    (void)ctx;
-    if (out_status == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    memset(out_status, 0, sizeof(sys_status_snapshot_t));
-    sensor_record_t rec = {0};
-    env_stats_t stats = {0};
-    if (app_storage_get_latest_snapshot(&rec, &stats)) {
-        out_status->sensor_valid = true;
-        out_status->temp_c = (rec.temperature != INVALID_TEMP_VALUE)
-                                 ? ((float)rec.temperature / 10.0f)
-                                 : stats.temp_avg;
-        out_status->humi_pct = (rec.humidity != INVALID_HUMI_VALUE)
-                                   ? ((float)rec.humidity / 10.0f)
-                                   : stats.humi_avg;
-        out_status->lux = (rec.lux > 0xFFFFU) ? 0xFFFFU : (uint16_t)rec.lux;
-        out_status->sensor_ts = rec.timestamp;
-    }
+    if (out_status == NULL) return;
     out_status->volume_pct       = audio_engine_adjust_volume(0);
     out_status->is_muted         = atomic_load(&s_is_muted);
     out_status->is_music_playing = atomic_load(&s_is_music_playing);
@@ -75,7 +58,6 @@ esp_err_t app_voice_get_sys_status(sys_status_snapshot_t *out_status, void *ctx)
     out_status->err_seq = s_err_seq;
     memcpy(out_status->last_err, s_last_err, sizeof(out_status->last_err));
     taskEXIT_CRITICAL(&s_err_spinlock);
-    return ESP_OK;
 }
 esp_err_t app_voice_exec_ctrl_cmd(ctrl_cmd_id_t cmd, void *ctx)
 {
@@ -121,47 +103,35 @@ void app_voice_on_audio_event(audio_event_t event, size_t pcm_bytes)
         }
     }
 }
+/* G-07：TTS 直接 PSRAM 播放，不寫 SD cache、無 SD 可播。
+ * finished 事件清除 speaking 並供 T-03-05 listening window 串接。 */
+void app_voice_on_tts_finished(audio_tts_finish_t result)
+{
+    atomic_store(&s_is_speaking, false);
+    oled_ui_set_voice_icon(XIAOZHI_ICON_IDLE); /* T-04-05 */
+    ESP_LOGI(TAG, "TTS finished (%d)", (int)result);
+    /* T-03-05：僅正常播畢開 5 秒窗；打斷/取代/錯誤不開窗並取消舊窗 */
+    if (result == AUDIO_TTS_FINISHED_COMPLETED) {
+        voice_chat_on_tts_finished();
+    } else {
+        voice_chat_cancel();
+    }
+}
+
 esp_err_t app_voice_on_tts_ready(const uint8_t *audio_data, size_t audio_len,
                                  const char *content_type, void *ctx)
 {
     (void)ctx;
-    if (audio_data == NULL || audio_len == 0U) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (!sd_media_is_mounted()) {
-        record_async_error("SD 卡未掛載，無法暫存雲端語音");
-        return ESP_ERR_INVALID_STATE;
-    }
-    bool is_wav = (content_type != NULL && strstr(content_type, "wav") != NULL);
-    const char *target_path = is_wav ? SD_TTS_REPLY_WAV : SD_TTS_REPLY_MP3;
-    SemaphoreHandle_t sd_mtx = board_get_sd_mutex();
-    if (sd_mtx == NULL ||
-        xSemaphoreTake(sd_mtx, pdMS_TO_TICKS(SD_VOICE_MUTEX_WAIT_MS)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
-    struct stat st;
-    if (stat(SD_CACHE_DIR, &st) != 0) {
-        (void)mkdir(SD_CACHE_DIR, 0775);
-    }
-    FILE *fp = fopen(target_path, "wb");
-    if (fp == NULL) {
-        xSemaphoreGive(sd_mtx);
-        record_async_error("開啟 TTS 暫存檔失敗");
-        return ESP_FAIL;
-    }
-    size_t written = fwrite(audio_data, 1U, audio_len, fp);
-    (void)fflush(fp);
-    (void)fsync(fileno(fp));
-    fclose(fp);
-    xSemaphoreGive(sd_mtx);
-    if (written != audio_len) {
-        record_async_error("寫入 TTS 暫存檔不完整");
-        return ESP_FAIL;
-    }
+    voice_chat_cancel(); /* 新 TTS 到達，舊 listening window 作廢 */
     atomic_store(&s_is_music_playing, false);
     atomic_store(&s_is_speaking, true);
-    esp_err_t err = audio_engine_play_file(target_path);
-    atomic_store(&s_is_speaking, false);
+    oled_ui_set_voice_icon(XIAOZHI_ICON_SPEAKING); /* T-04-05 */
+    esp_err_t err = audio_engine_play_tts_mem(audio_data, audio_len,
+                                              content_type);
+    if (err != ESP_OK) {
+        atomic_store(&s_is_speaking, false);
+        record_async_error("雲端語音播放失敗（格式/大小不符）");
+    }
     return err;
 }
 
@@ -255,6 +225,7 @@ void app_voice_on_command(voice_cmd_id_t cmd)
             break;
 
         case VOICE_CMD_WAKEUP:
+            audio_engine_trigger_barge_in(); /* 先 <50ms 打斷播音再播提示音 */
             if (sd_media_is_mounted()) {
                 atomic_store(&s_is_music_playing, false);
                 atomic_store(&s_is_speaking, true);
@@ -274,11 +245,11 @@ void app_voice_on_command(voice_cmd_id_t cmd)
         }
 
         case VOICE_CMD_VOL_UP:
-            (void)net_manager_set_system_volume(audio_engine_adjust_volume(10));
+            (void)audio_engine_adjust_volume(10); /* 1s 防抖寫回 sys_config */
             break;
 
         case VOICE_CMD_VOL_DOWN:
-            (void)net_manager_set_system_volume(audio_engine_adjust_volume(-10));
+            (void)audio_engine_adjust_volume(-10);
             break;
 
         case VOICE_CMD_MUTE: {
@@ -287,6 +258,16 @@ void app_voice_on_command(voice_cmd_id_t cmd)
             (void)audio_engine_set_mute(next_mute);
             break;
         }
+
+        case VOICE_CMD_RECORD_START:
+            if (local_recorder_start() != ESP_OK)
+                record_async_error("開始錄音失敗（SD 未掛載/空間不足）");
+            break;
+
+        case VOICE_CMD_RECORD_STOP:
+            if (local_recorder_stop() != ESP_OK)
+                record_async_error("停止錄音失敗（未在錄音）");
+            break;
 
         case VOICE_CMD_NONE:
         default:

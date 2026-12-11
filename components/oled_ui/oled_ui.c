@@ -1,388 +1,161 @@
 #include "oled_ui.h"
-
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
-
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
-
-#include "board_config.h"
-#include "system_types.h"
-#include "board_bsp.h"
 #include "oled_ssd1306.h"
+#include "oled_render.h"
+#include "oled_dimmer.h"
 
 static const char *TAG = "oled_ui";
+#define OLED_UI_FRAME_MS 100U /* 10 FPS */
+static SemaphoreHandle_t s_mutex;
+static TaskHandle_t s_task;
+static oled_ui_state_t s_ui;
+static bool s_dirty = true;
+static uint32_t s_raw_lux = 100;
 
-#define OLED_UI_FPS                 10U
-#define OLED_UI_FRAME_PERIOD_MS     (1000U / OLED_UI_FPS) /* 100ms (10FPS) */
-#define OLED_UI_TASK_STACK          3072U
-#define OLED_UI_TASK_PRIO           4U
-#define OLED_UI_TASK_CORE           1
-
-#define LUX_EMA_ALPHA               0.25f
-#define OLED_CONTRAST_MIN           0x10U
-#define OLED_CONTRAST_MAX           0xFFU
-
-typedef struct {
-    bool            initialized;
-    bool            dirty;
-    bool            has_record;
-    bool            has_stats;
-    bool            ema_initialized;
-    sensor_record_t record;
-    env_stats_t     stats;
-    uint8_t         alert_flags;
-    net_mode_t      net_mode;
-    char            net_label[24];
-    uint32_t        raw_lux;
-    float           ema_lux;
-    uint8_t         last_contrast;
-} oled_ui_state_t;
-
-static SemaphoreHandle_t s_ui_mutex       = NULL;
-static TaskHandle_t      s_ui_task_handle = NULL;
-static oled_ui_state_t   s_ui             = {0};
-
-static const char *net_mode_short_tag(net_mode_t mode)
-{
-    switch (mode) {
-        case NET_MODE_ONLINE:
-            return "[ONLINE]";
-        case NET_MODE_WEB_CFG:
-            return "[WEBCFG]";
-        case NET_MODE_OFFLINE:
-        default:
-            return "[OFFLNE]";
-    }
-}
-
-static char trend_symbol(int8_t trend)
-{
-    if (trend > 0) {
-        return '^';
-    }
-    if (trend < 0) {
-        return 'v';
-    }
-    return '=';
-}
-
-static uint8_t compute_contrast_from_ema_lux(float ema_lux)
-{
-    if (ema_lux <= 10.0f) {
-        return OLED_CONTRAST_MIN;
-    }
-    if (ema_lux >= 1000.0f) {
-        return OLED_CONTRAST_MAX;
-    }
-    float ratio = (ema_lux - 10.0f) / 990.0f;
-    return (uint8_t)(OLED_CONTRAST_MIN + (ratio * (float)(OLED_CONTRAST_MAX - OLED_CONTRAST_MIN)));
-}
-
-static void render_top_section(void)
-{
-    char line0[24];
-    char line1[24];
-
-    if (s_ui.alert_flags != STORAGE_ALERT_NONE) {
-        /* Page 0~1 (y=0..15): 反白置頂顯示儲存警告旗標 */
-        oled_fb_fill_rect(0, 0, OLED_WIDTH, 15, true);
-
-        if (s_ui.alert_flags & STORAGE_ALERT_SD_FULL) {
-            snprintf(line0, sizeof(line0), "!ALERT: SD CARD FULL!");
-        } else if (s_ui.alert_flags & STORAGE_ALERT_SD_LOW) {
-            snprintf(line0, sizeof(line0), "!WARN: SD SPACE LOW !");
-        } else {
-            snprintf(line0, sizeof(line0), "!WARN: EEPROM > 80%% !");
-        }
-
-        snprintf(line1, sizeof(line1), "FLG:0x%02X %s",
-                 s_ui.alert_flags, net_mode_short_tag(s_ui.net_mode));
-
-        oled_fb_draw_str(1, 0, line0, true);
-        oled_fb_draw_str(1, 8, line1, true);
-    } else {
-        char time_buf[12] = "--:--:--";
-        if (s_ui.has_record && s_ui.record.timestamp > 0U) {
-            time_t ts = (time_t)s_ui.record.timestamp;
-            struct tm tm_now = {0};
-            localtime_r(&ts, &tm_now);
-            snprintf(time_buf, sizeof(time_buf), "%02d:%02d:%02d",
-                     tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
-        }
-
-        snprintf(line0, sizeof(line0), "%-8s %s",
-                 net_mode_short_tag(s_ui.net_mode), time_buf);
-
-        if (s_ui.net_label[0] != '\0') {
-            snprintf(line1, sizeof(line1), "NET: %.16s", s_ui.net_label);
-        } else {
-            snprintf(line1, sizeof(line1), "NET: STANDALONE");
-        }
-
-        oled_fb_draw_str(0, 0, line0, false);
-        oled_fb_draw_str(0, 8, line1, false);
-    }
-
-    oled_fb_draw_hline(0, 15, OLED_WIDTH, true);
-}
-
-static void render_middle_section(void)
-{
-    char line_temp[24];
-    char line_humi[24];
-    char line_lux[24];
-
-    bool dht_valid = s_ui.has_record &&
-                     ((s_ui.record.status_flags & REC_FLAG_SHT41_VALID) != 0U) &&
-                     (s_ui.record.temperature != INVALID_TEMP_VALUE) &&
-                     (s_ui.record.humidity != INVALID_HUMI_VALUE);
-
-    if (dht_valid) {
-        int temp_val = (int)s_ui.record.temperature;
-        char sign = (temp_val < 0) ? '-' : ' ';
-        int abs_temp = (temp_val < 0) ? -temp_val : temp_val;
-        char tr = s_ui.has_stats ? trend_symbol(s_ui.stats.temp_trend) : '=';
-
-        snprintf(line_temp, sizeof(line_temp), "TEMP:%c%2d.%1d C  [%c]",
-                 sign, abs_temp / 10, abs_temp % 10, tr);
-
-        unsigned int humi_val = (unsigned int)s_ui.record.humidity;
-        snprintf(line_humi, sizeof(line_humi), "HUMI: %3u.%1u %%",
-                 humi_val / 10U, humi_val % 10U);
-    } else {
-        snprintf(line_temp, sizeof(line_temp), "TEMP: --.- C  [=]");
-        snprintf(line_humi, sizeof(line_humi), "HUMI: --.- %%");
-    }
-
-    bool gy30_valid = s_ui.has_record &&
-                      ((s_ui.record.status_flags & REC_FLAG_GY30_VALID) != 0U);
-    if (gy30_valid) {
-        snprintf(line_lux, sizeof(line_lux), "LUX : %5lu LX",
-                 (unsigned long)s_ui.record.lux);
-    } else {
-        snprintf(line_lux, sizeof(line_lux), "LUX : ----- LX");
-    }
-
-    oled_fb_draw_str(0, 18, line_temp, false);
-    oled_fb_draw_str(0, 28, line_humi, false);
-    oled_fb_draw_str(0, 38, line_lux, false);
-
-    oled_fb_draw_hline(0, 47, OLED_WIDTH, true);
-}
-
-static void render_bottom_section(void)
-{
-    char line_stat0[24];
-    char line_stat1[24];
-
-    if (s_ui.has_stats && s_ui.stats.valid_count > 0U) {
-        snprintf(line_stat0, sizeof(line_stat0), "T:%4.1f-%4.1f A:%4.1f",
-                 (double)s_ui.stats.temp_min,
-                 (double)s_ui.stats.temp_max,
-                 (double)s_ui.stats.temp_avg);
-
-        snprintf(line_stat1, sizeof(line_stat1), "H:%2.0f-%2.0f%% N:%lu",
-                 (double)s_ui.stats.humi_min,
-                 (double)s_ui.stats.humi_max,
-                 (unsigned long)s_ui.stats.valid_count);
-    } else {
-        snprintf(line_stat0, sizeof(line_stat0), "STATS: COLLECTING...");
-        snprintf(line_stat1, sizeof(line_stat1), "WINDOW SAMPLES: 0");
-    }
-
-    oled_fb_draw_str(0, 49, line_stat0, false);
-    oled_fb_draw_str(0, 57, line_stat1, false);
-}
-
-static void oled_ui_compose_locked(void)
+static void compose_locked(void)
 {
     oled_fb_clear();
-    render_top_section();
-    render_middle_section();
-    render_bottom_section();
-    s_ui.dirty = false;
+    oled_render_top(&s_ui);
+    oled_render_middle(&s_ui);
+    oled_render_bottom(&s_ui);
+    s_dirty = false;
 }
 
 static void task_oled_ui(void *arg)
 {
     (void)arg;
-    TickType_t last_wake_time = xTaskGetTickCount();
-    const TickType_t frame_period = pdMS_TO_TICKS(OLED_UI_FRAME_PERIOD_MS);
-    uint32_t frame_counter = 0U;
-
-    ESP_LOGI(TAG, "task_oled_ui started on Core %d (%u FPS)",
-             xPortGetCoreID(), OLED_UI_FPS);
-
+    TickType_t last = xTaskGetTickCount();
+    ESP_LOGI(TAG, "task_oled_ui on Core %d (10 FPS)", xPortGetCoreID());
     while (1) {
-        bool need_flush = false;
-        bool update_contrast = false;
-        uint8_t next_contrast = 0;
-
-        if (xSemaphoreTake(s_ui_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-            /* 1. EMA 環境光平滑濾波與對比度計算 */
-            if (!s_ui.ema_initialized) {
-                s_ui.ema_lux = (float)s_ui.raw_lux;
-                s_ui.ema_initialized = true;
-            } else {
-                s_ui.ema_lux = (LUX_EMA_ALPHA * (float)s_ui.raw_lux) +
-                               ((1.0f - LUX_EMA_ALPHA) * s_ui.ema_lux);
+        bool flush = false;
+        if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            s_ui.frame++;
+            /* 500 ms animation/blink cadence + dirty updates. */
+            if (s_dirty || (s_ui.frame % 5U) == 0U) {
+                compose_locked();
+                flush = true;
             }
-
-            next_contrast = compute_contrast_from_ema_lux(s_ui.ema_lux);
-            int diff = (int)next_contrast - (int)s_ui.last_contrast;
-            if (diff < 0) {
-                diff = -diff;
-            }
-            if (diff >= 2) {
-                s_ui.last_contrast = next_contrast;
-                update_contrast = true;
-            }
-
-            /* 2. Dirty 狀態或每秒心跳重繪 Framebuffer */
-            frame_counter++;
-            if (s_ui.dirty || (frame_counter % OLED_UI_FPS) == 0U) {
-                oled_ui_compose_locked();
-                need_flush = true;
-            }
-
-            xSemaphoreGive(s_ui_mutex);
+            if ((s_ui.frame % 10U) == 0U) oled_dimmer_update_lux(s_raw_lux);
+            xSemaphoreGive(s_mutex);
         }
-
-        /* 3. 在 Mutex 之外執行 I2C 刷新 */
-        if (oled_ssd1306_is_online()) {
-            if (update_contrast) {
-                (void)oled_ssd1306_set_contrast(next_contrast);
-            }
-            if (need_flush) {
-                (void)oled_ssd1306_flush();
-            }
-        }
-
-        vTaskDelayUntil(&last_wake_time, frame_period);
+        if (flush && oled_ssd1306_is_online()) (void)oled_ssd1306_flush();
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(OLED_UI_FRAME_MS));
     }
 }
 
 esp_err_t oled_ui_init(void)
 {
-    if (s_ui_mutex == NULL) {
-        s_ui_mutex = xSemaphoreCreateMutex();
-        if (s_ui_mutex == NULL) {
-            ESP_LOGE(TAG, "Failed to create oled_ui mutex");
-            return ESP_ERR_NO_MEM;
-        }
+    if (s_mutex == NULL) {
+        s_mutex = xSemaphoreCreateMutex();
+        if (s_mutex == NULL) return ESP_ERR_NO_MEM;
     }
-
-    esp_err_t hw_ret = oled_ssd1306_init();
-
-    if (xSemaphoreTake(s_ui_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    esp_err_t hw = oled_ssd1306_init();
+    if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         memset(&s_ui, 0, sizeof(s_ui));
-        s_ui.initialized = true;
-        s_ui.dirty = true;
-        s_ui.alert_flags = STORAGE_ALERT_NONE;
         s_ui.net_mode = NET_MODE_OFFLINE;
-        s_ui.raw_lux = 100U;
-        s_ui.ema_lux = 100.0f;
-        s_ui.ema_initialized = true;
-        s_ui.last_contrast = 0x8F;
-
-        oled_ui_compose_locked();
-        xSemaphoreGive(s_ui_mutex);
+        s_ui.voice_icon = XIAOZHI_ICON_IDLE;
+        s_dirty = true;
+        compose_locked();
+        xSemaphoreGive(s_mutex);
     }
-
-    if (oled_ssd1306_is_online()) {
-        (void)oled_ssd1306_flush();
-    } else {
-        ESP_LOGW(TAG, "OLED display offline; UI framebuffer running in degraded mode");
-    }
-
-    if (s_ui_task_handle == NULL) {
-        BaseType_t task_ret = xTaskCreatePinnedToCore(
-            task_oled_ui,
-            "task_oled_ui",
-            OLED_UI_TASK_STACK,
-            NULL,
-            OLED_UI_TASK_PRIO,
-            &s_ui_task_handle,
-            OLED_UI_TASK_CORE
-        );
-        if (task_ret != pdPASS) {
-            s_ui_task_handle = NULL;
-            ESP_LOGE(TAG, "Failed to create task_oled_ui on Core %d", OLED_UI_TASK_CORE);
+    if (oled_ssd1306_is_online()) (void)oled_ssd1306_flush();
+    else ESP_LOGW(TAG, "OLED offline; framebuffer degraded mode");
+    if (s_task == NULL) {
+        if (xTaskCreatePinnedToCore(task_oled_ui, "task_oled_ui", 3072,
+                                    NULL, 4, &s_task, 1) != pdPASS) {
+            s_task = NULL;
             return ESP_ERR_NO_MEM;
         }
     }
-
-    return hw_ret;
+    return hw;
 }
+
+#define UI_LOCK() (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(50)) == pdTRUE)
+#define UI_UNLOCK() do { s_dirty = true; xSemaphoreGive(s_mutex); } while (0)
 
 void oled_ui_update_sensor(const sensor_record_t *rec, const env_stats_t *stats)
 {
-    if (s_ui_mutex == NULL) {
-        return;
+    if (!UI_LOCK()) return;
+    if (rec) {
+        s_ui.record = *rec;
+        s_ui.has_record = true;
+        if (rec->status_flags & REC_FLAG_GY30_VALID) s_raw_lux = rec->lux;
     }
-
-    if (xSemaphoreTake(s_ui_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (rec != NULL) {
-            s_ui.record = *rec;
-            s_ui.has_record = true;
-            if ((rec->status_flags & REC_FLAG_GY30_VALID) != 0U) {
-                s_ui.raw_lux = rec->lux;
-            }
-        }
-        if (stats != NULL) {
-            s_ui.stats = *stats;
-            s_ui.has_stats = true;
-        }
-        s_ui.dirty = true;
-        xSemaphoreGive(s_ui_mutex);
-    }
+    if (stats) { s_ui.stats = *stats; s_ui.has_stats = true; }
+    UI_UNLOCK();
 }
 
-void oled_ui_set_alert_flags(uint8_t alert_flags)
+void oled_ui_update_live(const sensor_live_cache_t *live)
 {
-    if (s_ui_mutex == NULL) {
-        return;
-    }
-
-    if (xSemaphoreTake(s_ui_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (s_ui.alert_flags != alert_flags) {
-            s_ui.alert_flags = alert_flags;
-            s_ui.dirty = true;
-        }
-        xSemaphoreGive(s_ui_mutex);
-    }
+    if (!live || !UI_LOCK()) return;
+    s_ui.live = *live;
+    s_ui.live.cache_mutex = NULL;
+    s_ui.has_live = true;
+    if (live->sensor_status_mask & SENSOR_STATUS_GY30_VALID)
+        s_raw_lux = live->current_lux;
+    UI_UNLOCK();
 }
 
-void oled_ui_set_net_status(net_mode_t mode, const char *ip_or_ssid)
+void oled_ui_set_alert_flags(uint8_t f)
 {
-    if (s_ui_mutex == NULL) {
-        return;
-    }
+    if (!UI_LOCK()) return;
+    s_ui.alert_flags = f;
+    UI_UNLOCK();
+}
 
-    if (xSemaphoreTake(s_ui_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        s_ui.net_mode = mode;
-        if (ip_or_ssid != NULL) {
-            snprintf(s_ui.net_label, sizeof(s_ui.net_label), "%s", ip_or_ssid);
-        } else {
-            s_ui.net_label[0] = '\0';
-        }
-        s_ui.dirty = true;
-        xSemaphoreGive(s_ui_mutex);
-    }
+void oled_ui_set_net_status(net_mode_t mode, const char *label)
+{
+    if (!UI_LOCK()) return;
+    s_ui.net_mode = mode;
+    snprintf(s_ui.net_label, sizeof(s_ui.net_label), "%s", label ? label : "");
+    UI_UNLOCK();
 }
 
 void oled_ui_adjust_contrast_by_lux(uint32_t lux)
 {
-    if (s_ui_mutex == NULL) {
-        return;
-    }
+    if (!UI_LOCK()) return;
+    s_raw_lux = lux;
+    xSemaphoreGive(s_mutex);
+}
 
-    if (xSemaphoreTake(s_ui_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        s_ui.raw_lux = lux;
-        xSemaphoreGive(s_ui_mutex);
-    }
+void oled_ui_set_sync_pending(uint16_t n)
+{
+    if (!UI_LOCK()) return;
+    s_ui.sync_pending = n;
+    UI_UNLOCK();
+}
+
+void oled_ui_set_sd_present(bool p)
+{
+    if (!UI_LOCK()) return;
+    s_ui.sd_present = p;
+    UI_UNLOCK();
+}
+
+void oled_ui_set_sgp41_warning(bool w)
+{
+    if (!UI_LOCK()) return;
+    s_ui.sgp41_warning = w;
+    UI_UNLOCK();
+}
+
+void oled_ui_set_voice_icon(xiaozhi_icon_t icon)
+{
+    if (!UI_LOCK()) return;
+    s_ui.voice_icon = icon;
+    UI_UNLOCK();
+}
+
+void oled_ui_set_recording(bool recording, uint32_t elapsed_s)
+{
+    if (!UI_LOCK()) return;
+    s_ui.recording = recording;
+    s_ui.rec_elapsed_s = elapsed_s;
+    if (recording) s_ui.voice_icon = XIAOZHI_ICON_RECORDING;
+    UI_UNLOCK();
 }

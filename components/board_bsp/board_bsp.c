@@ -48,6 +48,7 @@ esp_err_t board_init(void)
         return ESP_OK;
     }
 
+    time_sync_init();
     if (board_get_i2c_mutex() == NULL || board_get_sd_mutex() == NULL) {
         ESP_LOGE(TAG, "Failed to create hardware mutexes");
         return ESP_ERR_NO_MEM;
@@ -111,6 +112,9 @@ i2s_chan_handle_t board_get_i2s_tx_chan(void)
 {
     return s_i2s_tx_handle;
 }
+
+void board_set_i2s_rx_chan(i2s_chan_handle_t chan) { s_i2s_rx_handle = chan; }
+void board_set_i2s_tx_chan(i2s_chan_handle_t chan) { s_i2s_tx_handle = chan; }
 
 /* =========================================================================
  * 標準校驗演算法（CRC16-MODBUS & IEEE 802.3 CRC32）

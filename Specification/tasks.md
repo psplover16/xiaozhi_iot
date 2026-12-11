@@ -6,7 +6,7 @@
 >
 > **任務總數**：原 45 項（T 任務）＋新增 13 項（G-01～G-05、G-06A、G-06B、G-07～G-12）＝**58 項**。勾選狀態保留原樣：**已勾選 10 項、未勾選 48 項**。新增 G 任務全部未勾選。
 >
-> **施工原則**：一次施工一項任務；每個 Phase 完成後停下讓 Lin 確認；未經 Lin 同意不 commit、不建立 PR、不存取其他儲存庫或 `main`／`dev/v1`。本文件本身不授權修改程式碼；每次施工與寫入仍須依 Lin 當次指示。
+> **施工原則**：一次施工一項任務；未經 Lin 同意不 commit、不建立 PR、不存取其他儲存庫或 `main`／`dev/v1`。（2026-12-11 後續授權更新：Lin 已授權在 `feature/muse_v1` 範圍內嚴謹模式自動連續施工、逐任務本地 commit、每 3 任務通知不停下，累積變更待 Lin 一次核准推送；取代原「每 Phase 停下確認／逐次詢問 commit」。）
 
 ## 決策紀錄（2026-12-11，Lin 核准）
 
@@ -24,6 +24,27 @@
 10. **SD 同步備份**：`.synced` 同日多次同步以序號避碰撞（`.synced`、`_2.synced`、`_3.synced`…）；SD 剩餘空間低於 `sd_warn_free_mb`（預設 100 MB，Web 可調 50～1000 MB）時只刪最舊 `.synced`；永不自動刪除未同步 `.bin` 或錄音檔。SD log 固定採 raw fixed-size records：每筆 32 bytes 直接 append、不加 batch header，尾端不足 32 bytes 視為斷電殘留並忽略、記錄警告。
 11. **錄音**：固定 WAV、固定路徑 `/sdcard/rec/`，單次上限依設定；本版不做 MP3 錄音、不開放路徑自訂。
 12. **雲端 G-06**：拆為 G-06A（先定協定與裝置端）與 G-06B（後端 MVP 之後再做，不阻擋裝置開發）。`server_url` 明確定義為可由 Web 更換的 **API Base URL**；端點固定為 `POST {server_url}/v1/records/batch` 與 `POST {server_url}/v1/voice/chat`；Token 欄位為 `char cloud_token[128]`（最多 127 字元，建議使用 32～64 字元隨機 Token），Web 遮罩並提供測試連線，後端只保存 Token 雜湊；Device ID 由 ESP32-S3 eFuse MAC 產生，格式 `xiaozhi-aabbccddeeff`，Web／Dashboard 唯讀，原廠復原不改變。請求帶 `Authorization: Bearer <token>` 與 `X-Device-Id`。感測批次採 JSON v1（`schema_version`、`device_id`、`batch_id`、`seq_epoch`、`seq_from`、`seq_to`、`record_count`、`records[]`），每批最多 50 筆，送出前驗證本地 record CRC32；ACK 回 `accepted_from`／`accepted_to`／`accepted_count`，只標記 ACK 範圍；ACK 遺失可冪等重傳，後端以 `(device_id, seq_epoch, seq_id)` 唯一限制去重；雲端關閉或 URL 為空時不上傳、不刪資料。後端 MVP 只做接收、驗 Token、入庫、ACK；技術棧現在不鎖定，只定義 API 契約與驗收，G-06B 施工前再選型（預設建議 Python FastAPI＋SQLite，正式多使用者再評估 PostgreSQL）；語音 AI 與儀表板後續擴充。
+
+## 2026-12-12 施工現況（已實作未勾選，不得誤讀為已驗證）
+
+- Phase 0～6 與 G-01～G-12 全部已實作並逐項本地 commit 至 `feature/muse_v1`
+  （含 G-06B 後端 MVP FastAPI＋SQLite、T-06-05 驗收準備、G-11 拆分收尾、G-12 文件更正）；
+  每項 `idf.py build` 0 warning、host 測試通過、backend pytest 通過，Unity 案例編入韌體。
+- **勾選維持原樣（已勾選 10、未勾選 48）**：未勾選項多為「已實作、待硬體驗證」，
+  不是未施工；原已勾選 10 項中 6 項的部分符合問題已由對應 G 任務處理，但同樣待上機確認。
+- **尚未驗證、不得宣稱通過**：Unity 上機實跑、拔電 5 次、無 SD 對話、2 小時長效
+  （SRAM min >2 KB / PSRAM 洩漏）、感測器實測、真實後端部署與裝置連線、語音往返。
+  驗收步驟與判讀標準見 repo 根目錄 `ACCEPTANCE_CHECKLIST.md`。
+- 目標已鎖定 ESP32-S3-N16R8（2026-12-12 修正）：`sdkconfig.defaults` 設 `CONFIG_IDF_TARGET="esp32s3"`、16MB Flash、Octal PSRAM 80 MHz；`idf.py set-target esp32s3` 全量重建 exit 0、0 warning，bin 0x20B010（app 分區 49% free、DIRAM remain 140,734 B）。PSRAM 實際容量/模式待上機 log 確認。
+- G-12 核對結論（2026-12-12）：SGP41 conditioning 0x2612／measure 0x2619、Gas Index 為
+  自製 float adaptive baseline（非官方演算法）、有效指數 1～500（無效 0xFFFF）、
+  密碼/Token 只回 has_pass/has_token 遮罩語意、I2S RX 為 INMP441 32-bit stereo slot
+  取高 16 位、sensor hub Core 0／audio+SR Core 1、EEPROM 1024 筆（舊 1984/2040 為錯誤常數）、
+  SD 單一目錄 `/sdcard/logs` raw 32-byte records、TTS 走 PSRAM 不強制寫 SD、
+  SGP41 警告預設 VOC 250／NOx 100／遲滯 10%／冷卻 10 分鐘、`server_url` 為 API Base URL
+  （`/v1/records/batch`、`/v1/voice/chat`、`/v1/health`）、音量單一真相
+  `sys_config.system_volume` 預設 70%。舊規格的 TTS 存 SD、線性調光、MP3 錄音、
+  DHT22、CRC16 紀錄校驗均已排除，程式與註解不得再引用為施工依據。
 
 ## 2026-12-11 唯讀盤點狀態（不得誤讀勾選）
 
@@ -895,5 +916,5 @@ Phase 6：ACK 補傳排空、NTP、整機聯調、後端 MVP 與文件更正 (T-
 ## 待驗證事項
 
 - Token 長度、Device ID 來源、Authorization 格式、JSON v1 批次格式、SD raw records 格式、synced watermark、SGP41 10% 遲滯、SD purge 門檻均已於 2026-12-11 定案，見決策紀錄與對應任務，不得再列為待決定。
-- 後端技術棧、部署與資料庫於 G-06B 施工前選型（預設建議 FastAPI＋SQLite）；API 契約已定案，裝置端不因此停工。語音 AI／儀表板範圍屬後續擴充。
+- 後端已依預設選型實作 G-06B MVP（FastAPI＋SQLite，`backend/`，pytest 通過）；部署方式與真實裝置連線待 Lin 決定與實測。語音 AI（`/v1/voice/chat` 目前明確 501 stub）／儀表板屬後續擴充。
 - 編譯、Unity、硬體、斷電、SD 熱插拔、長效運行與真實後端驗收均待實際執行；完成前不得勾選對應驗收或宣稱通過。

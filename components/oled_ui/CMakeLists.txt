@@ -2,10 +2,15 @@ idf_component_register(
     SRCS
         "oled_ssd1306.c"
         "oled_ui.c"
+        "ssd1306_fonts.c"
+        "oled_dimmer.c"
+        "oled_render.c"
     INCLUDE_DIRS
         "include"
         "."
     REQUIRES
         board_bsp
         board_config
+    PRIV_REQUIRES
+        esp_timer
 )

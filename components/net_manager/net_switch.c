@@ -123,6 +123,7 @@ esp_err_t net_mode_ctrl_set_legacy_mode(net_mode_t mode)
     }
     if (mode == NET_MODE_ONLINE) {
         net_manager_set_cloud_enabled(true);
+        (void)net_mode_exit_ap_setup(); /* STA kept if already connected */
         return net_manager_set_wifi_enabled(true);
     }
     net_mode_ctrl_force_ap_setup();

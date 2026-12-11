@@ -59,8 +59,8 @@ typedef struct __attribute__((packed)) {
     int16_t  temperature;      // 2B: 溫度 (實際值 x 10, 如 265 代表 26.5°C)
     uint16_t humidity;         // 2B: 相對濕度 (實際值 x 10, 如 550 代表 55.0%)
     uint32_t lux;              // 4B: 光照強度 (lux)
-    uint16_t voc_index;        // 2B: SGP41 VOC 指標 (0~500)
-    uint16_t nox_index;        // 2B: SGP41 NOx 指標 (0~500)
+    uint16_t voc_index;        // 2B: SGP41 VOC 指標 (有效 1~500，無效 0xFFFF)
+    uint16_t nox_index;        // 2B: SGP41 NOx 指標 (有效 1~500，無效 0xFFFF)
     uint16_t peak_voc;         // 2B: 該 60 秒視窗內之最高 VOC 峰值
     uint16_t status_flags;     // 2B: 狀態旗標 (感測器在線、網路在線、校時標記)
     uint8_t  reserved[6];      // 6B: reserved[0..3]=seq_epoch LE，[4..5] 保留 0
@@ -118,8 +118,8 @@ typedef struct {
     float    current_temp;         // 當前溫度 (°C)
     float    current_humi;         // 當前濕度 (% RH)
     uint32_t current_lux;          // 當前光照 (lux)
-    uint16_t current_voc;          // 當前 VOC 指標 (0~500)
-    uint16_t current_nox;          // 當前 NOx 指標 (0~500)
+    uint16_t current_voc;          // 當前 VOC 指標 (有效 1~500)
+    uint16_t current_nox;          // 當前 NOx 指標 (有效 1~500)
     uint16_t window_peak_voc;      // 本歸檔週期內最高 VOC
     uint16_t window_peak_nox;      // 本歸檔週期內最高 NOx
     uint32_t last_update_sht41;    // SHT41 最後更新時間戳

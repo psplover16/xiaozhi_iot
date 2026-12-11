@@ -1,8 +1,7 @@
-/* G-05/T-02-05/T-02-06 SD log writer：/sdcard/logs/YYYYMMDD.bin raw
- * 32-byte records append（無 batch header）、fsync+read-back verify、
- * 尾端殘筆截除、重試尾端去重、.synced 序號處置、purge 最舊 .synced。
- * 格式契約見 sd_media_logger.h。 */
+/* G-05/T-02-05/T-02-06 SD log writer：raw append、fsync+read-back、
+ * 殘尾截除、尾端去重、.synced 處置、purge。契約見 sd_media_logger.h。 */
 #include "sd_media_priv.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,6 +56,9 @@ esp_err_t sd_media_handle_sync_complete(uint32_t date, sd_sync_action_t action,
                                         uint32_t expected_size)
 {
     if (!sd_log_date_valid(date)) return ESP_ERR_INVALID_ARG;
+    /* T-02-06 雙模精確：非法 action 不處置（檔案保留），不默認 KEEP。 */
+    if (action != SD_SYNC_ACTION_DELETE && action != SD_SYNC_ACTION_KEEP)
+        return ESP_ERR_INVALID_ARG;
     if (!g_sd_ctx.mounted) return ESP_ERR_INVALID_STATE;
     if (!sd_media_lock()) return ESP_ERR_TIMEOUT;
     esp_err_t err = disposition_locked(date, expected_size, ".synced",
@@ -87,7 +89,7 @@ esp_err_t sd_media_append_records(uint32_t date, const sensor_record_t *records,
                      records[i].seq_id);
             return ESP_ERR_INVALID_ARG;
         }
-    if (!g_sd_ctx.mounted) return ESP_ERR_INVALID_STATE;
+    if (!g_sd_ctx.mounted) return ESP_ERR_NOT_FOUND; /* T-02-05 未插卡 */
     if (!sd_media_lock()) return ESP_ERR_TIMEOUT;
 
     esp_err_t err = sd_media_ensure_dir(SD_LOG_DIR);
@@ -100,10 +102,13 @@ esp_err_t sd_media_append_records(uint32_t date, const sensor_record_t *records,
                  path);
         err = sd_media_logger_rename_suffix_locked(date, ".legacy");
     }
-    FILE *fp = (err == ESP_OK) ? fopen(path, "a+b") : NULL;
+    errno = 0;
+    FILE *fp = (err == ESP_OK) ? fopen(path, "a+b") : NULL; /* append 二進位 */
     if (fp == NULL) {
+        int e = errno;
         sd_media_unlock();
-        return err != ESP_OK ? err : ESP_FAIL;
+        if (err != ESP_OK) return err;
+        return e == ENOSPC ? ESP_ERR_NOT_FOUND : ESP_FAIL; /* 卡滿同 T-02-05 */
     }
     long size = (fseek(fp, 0L, SEEK_END) == 0) ? ftell(fp) : -1L;
     if (size < 0L) { fclose(fp); sd_media_unlock(); return ESP_FAIL; }
@@ -133,10 +138,22 @@ esp_err_t sd_media_append_records(uint32_t date, const sensor_record_t *records,
     }
     size_t todo = count - dedup;
     err = ESP_OK;
+    uint64_t free_bytes = 0ULL;
+    if (todo > 0U && sd_media_free_bytes_locked(&free_bytes) == ESP_OK &&
+        free_bytes < (uint64_t)todo * REC_BYTES) {
+        /* 卡滿/空間不足：寫入前即拒絕（查詢失敗不誤判，交 fwrite 判定） */
+        ESP_LOGE(TAG, "SD full: %s needs %u bytes, free %" PRIu64, path,
+                 (unsigned)(todo * REC_BYTES), free_bytes);
+        fclose(fp);
+        if (size == 0L) (void)unlink(path); /* 不留本次新建空檔 */
+        sd_media_unlock();
+        return ESP_ERR_NOT_FOUND;
+    }
     if (todo > 0U) {
+        errno = 0;
         size_t wrote = fwrite(&records[dedup], REC_BYTES, todo, fp);
         if (wrote != todo || fflush(fp) != 0 || fsync(fileno(fp)) != 0)
-            err = ESP_FAIL;
+            err = errno == ENOSPC ? ESP_ERR_NOT_FOUND : ESP_FAIL;
     }
     if (err == ESP_OK && todo > 0U) { /* read-back 逐筆比對 */
         if (fseek(fp, size, SEEK_SET) != 0) err = ESP_FAIL;
@@ -190,17 +207,27 @@ static bool find_oldest_synced_locked(char *out, size_t out_len)
 esp_err_t sd_media_purge_old_archives(uint32_t min_free_mb)
 {
     if (!g_sd_ctx.mounted) return ESP_ERR_INVALID_STATE;
-    for (int iter = 0; iter < 1024; iter++) {
-        if (sd_media_get_free_mb() >= min_free_mb) return ESP_OK;
+    const uint64_t threshold = (uint64_t)min_free_mb * 1024ULL * 1024ULL;
+    /* 每輪刪一檔即有進展、檔案數有限，故不設任意上限（舊 1024 上限
+     * 在 .synced 超過 1024 個時會未達門檻即放棄）。 */
+    for (;;) {
         if (!sd_media_lock()) return ESP_ERR_TIMEOUT;
+        uint64_t free_bytes = 0ULL;
+        esp_err_t err = sd_media_free_bytes_locked(&free_bytes);
+        if (err != ESP_OK) { /* 查詢失敗 != 卡滿：不刪任何檔 */
+            sd_media_unlock();
+            ESP_LOGW(TAG, "free-space query failed (%s), purge skipped",
+                     esp_err_to_name(err));
+            return err;
+        }
+        if (free_bytes >= threshold) { sd_media_unlock(); return ESP_OK; }
         char path[80];
         bool found = find_oldest_synced_locked(path, sizeof(path));
         int rc = found ? unlink(path) : -1;
         sd_media_unlock();
-        if (!found) break; /* 無 .synced 可刪：永不刪 .bin/錄音 */
+        if (!found) return ESP_ERR_NO_MEM; /* 永不刪未同步 .bin/錄音 */
         if (rc != 0) return ESP_FAIL;
         ESP_LOGW(TAG, "purged oldest synced archive %s (free < %" PRIu32 " MB)",
                  path, min_free_mb);
     }
-    return sd_media_get_free_mb() >= min_free_mb ? ESP_OK : ESP_ERR_NO_MEM;
 }

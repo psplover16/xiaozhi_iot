@@ -83,11 +83,19 @@ esp_err_t sd_media_init(void)
 
 bool sd_media_is_mounted(void) { return g_sd_ctx.mounted; }
 
+esp_err_t sd_media_free_bytes_locked(uint64_t *out_free_bytes)
+{
+    if (out_free_bytes == NULL) return ESP_ERR_INVALID_ARG;
+    if (!g_sd_ctx.mounted) return ESP_ERR_INVALID_STATE;
+    uint64_t total_bytes = 0ULL;
+    return esp_vfs_fat_info(SD_MOUNT_POINT, &total_bytes, out_free_bytes);
+}
+
 uint32_t sd_media_get_free_mb(void)
 {
     if (!g_sd_ctx.mounted || !sd_media_lock()) return 0U;
-    uint64_t total_bytes = 0ULL, free_bytes = 0ULL;
-    esp_err_t err = esp_vfs_fat_info(SD_MOUNT_POINT, &total_bytes, &free_bytes);
+    uint64_t free_bytes = 0ULL;
+    esp_err_t err = sd_media_free_bytes_locked(&free_bytes);
     sd_media_unlock();
     if (err != ESP_OK) return 0U;
     return (uint32_t)(free_bytes / (1024ULL * 1024ULL));
@@ -113,6 +121,22 @@ esp_err_t sd_media_play_audio(const char *filepath)
     g_sd_ctx.playing        = true;
     esp_err_t err = (fmt == AUDIO_FMT_WAV) ? sd_media_play_wav_file(filepath)
                                            : sd_media_play_mp3_file(filepath);
+    g_sd_ctx.playing = false;
+    return err;
+}
+
+esp_err_t sd_media_play_audio_mem(const uint8_t *data, size_t len,
+                                  audio_format_t fmt)
+{
+    if (data == NULL || len == 0U) return ESP_ERR_INVALID_ARG;
+    if (fmt != AUDIO_FMT_WAV && fmt != AUDIO_FMT_MP3)
+        return ESP_ERR_NOT_SUPPORTED;
+    if (g_sd_ctx.playing) return ESP_ERR_INVALID_STATE;
+    /* G-07：不檢查 mounted——TTS PSRAM 播放不得以 SD 為必要條件 */
+    g_sd_ctx.stop_requested = false;
+    g_sd_ctx.playing        = true;
+    esp_err_t err = (fmt == AUDIO_FMT_WAV) ? sd_media_play_wav_mem(data, len)
+                                           : sd_media_play_mp3_mem(data, len);
     g_sd_ctx.playing = false;
     return err;
 }

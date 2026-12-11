@@ -18,8 +18,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
-#include "esp_sntp.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "board_config.h"
 #include "board_bsp.h"
 #include "env_sensors_drv.h"
@@ -31,9 +31,33 @@ static const char *TAG = "sensor_hub";
 #define HUB_TASK_STACK         5120U
 #define HUB_TASK_PRIO          5U
 #define HUB_TASK_CORE          0
-#define SNTP_TIMEOUT_MS        10000U
 
 static sensor_new_record_cb s_cb = NULL;
+static void cache_lock(void);
+static void cache_unlock(void);
+static sensor_warn_cb s_warn_cb = NULL;
+static sensor_audio_busy_cb s_busy_cb = NULL;
+static sgp41_warn_t s_warn;
+static bool s_warn_ready = false;
+
+void sensor_hub_register_warn_cb(sensor_warn_cb cb, sensor_audio_busy_cb busy)
+{
+    s_warn_cb = cb;
+    s_busy_cb = busy;
+    if (!s_warn_ready) { sgp41_warn_init(&s_warn, NULL); s_warn_ready = true; }
+}
+
+bool sensor_hub_is_sgp41_warning(void)
+{
+    return s_warn_ready && s_warn.warning;
+}
+
+void sensor_hub_set_warn_cfg(const sgp41_warn_cfg_t *cfg)
+{
+    if (!s_warn_ready) { sgp41_warn_init(&s_warn, cfg); s_warn_ready = true; }
+    else sgp41_warn_set_cfg(&s_warn, cfg);
+}
+
 static TaskHandle_t s_task = NULL;
 static bool s_init = false, s_ds3231 = false, s_gy30 = false;
 static bool s_sht41 = false, s_sgp41 = false;
@@ -60,6 +84,23 @@ esp_err_t sensor_hub_get_live_cache(sensor_live_cache_t *out)
 
 static void cache_lock(void) { xSemaphoreTake(s_core.cache.cache_mutex, portMAX_DELAY); }
 static void cache_unlock(void) { xSemaphoreGive(s_core.cache.cache_mutex); }
+
+static void eval_sgp41_warning(void)
+{
+    if (!s_warn_ready || s_warn_cb == NULL) return;
+    cache_lock();
+    uint16_t voc = s_core.cache.current_voc;
+    uint16_t nox = s_core.cache.current_nox;
+    uint16_t mask = s_core.cache.sensor_status_mask;
+    cache_unlock();
+    bool valid = (mask & SENSOR_STATUS_SGP41_VALID) &&
+                 !(mask & SENSOR_STATUS_SGP41_WARMUP) &&
+                 voc != INVALID_VOC_VALUE && nox != INVALID_NOX_VALUE;
+    bool busy = s_busy_cb ? s_busy_cb() : false;
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    sgp41_warn_result_t r = sgp41_warn_step(&s_warn, voc, nox, valid, busy, now_ms);
+    s_warn_cb(r.warning, r.beep_due);
+}
 /* seq state is shared with snapshot allocation: serialize on
  * cache_mutex once it exists (boot scan runs after hub init). */
 static bool seq_lock(void)
@@ -158,6 +199,7 @@ static void sensor_hub_task(void *arg)
                                            s_core.gy_sec, s_core.log_sec);
         if (due & SENSOR_HUB_DUE_SHT41) sample_sht41(now);
         sample_sgp41(now); /* 固定 1 秒，不受設定影響 */
+        eval_sgp41_warning(); /* G-08 */
         if (due & SENSOR_HUB_DUE_GY30) sample_gy30(now);
         tick++;
         if ((due & SENSOR_HUB_DUE_LOG) && s_cb != NULL) {
@@ -206,23 +248,12 @@ esp_err_t sensor_hub_start_task(void)
     return ESP_OK;
 }
 
-esp_err_t sensor_hub_sync_ntp(void)
+esp_err_t sensor_hub_rtc_writeback(void)
 {
-    if (esp_sntp_enabled()) esp_sntp_stop();
-    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
-    esp_sntp_setservername(0, "pool.ntp.org");
-    esp_sntp_setservername(1, "time.google.com");
-    esp_sntp_init();
-    uint32_t elapsed = 0;
-    while (sntp_get_sync_status() != SNTP_SYNC_STATUS_COMPLETED) {
-        if (elapsed >= SNTP_TIMEOUT_MS) return ESP_ERR_TIMEOUT;
-        vTaskDelay(pdMS_TO_TICKS(200));
-        elapsed += 200U;
-    }
+    if (!s_ds3231) return ESP_ERR_NOT_FOUND;
     time_t now = time(NULL);
     struct tm tmv = {0};
     localtime_r(&now, &tmv);
-    if (!s_ds3231) return ESP_ERR_NOT_FOUND;
     return env_ds3231_set_time(&tmv);
 }
 

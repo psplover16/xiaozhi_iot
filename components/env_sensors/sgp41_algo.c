@@ -2,7 +2,8 @@
  * @file sgp41_algo.c
  * @brief Lightweight Fixed-Cadence (1 Hz) Gas Index Algorithm for SGP41 VOC & NOx.
  *
- * Converts compensated SRAW_VOC and SRAW_NOX ticks into normalized 0..500 indices
+ * Converts compensated SRAW_VOC and SRAW_NOX ticks into normalized 1..500 indices (clamp [1,500]; invalid is reported
+ * by callers as 0xFFFF, never as an index value)
  * (VOC clean-air baseline = 100, NOx clean-air baseline = 1) with < 200B RAM usage.
  */
 

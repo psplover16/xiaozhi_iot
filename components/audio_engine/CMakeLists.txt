@@ -1,8 +1,17 @@
 idf_component_register(
     SRCS
         "audio_engine.c"
+        "audio_i2s.c"
+        "audio_volume.c"
+        "audio_preroll.c"
+        "voice_chat.c"
+        "local_recorder.c"
+        "local_recorder_writer.c"
+        "audio_tts_speak.c"
+        "audio_tts_mem.c"
         "audio_tx_ctrl.c"
         "sr_engine.c"
+        "sr_engine_tasks.c"
         "sr_cmd_dispatcher.c"
         "aec_ref.c"
     INCLUDE_DIRS

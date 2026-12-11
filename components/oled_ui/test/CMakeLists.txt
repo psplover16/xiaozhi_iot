@@ -8,4 +8,5 @@ idf_component_register(
         oled_ui
         board_bsp
         board_config
+        sensor_hub
 )

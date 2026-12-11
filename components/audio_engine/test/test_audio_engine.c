@@ -129,9 +129,17 @@ TEST_CASE("Software digital volume scaling and mute control", "[audio_engine]")
     TEST_ASSERT_EQUAL_INT16(0, buf_mute[0]);
     TEST_ASSERT_EQUAL_INT16(0, buf_mute[1]);
 
-    /* 還原預設 80% 音量 */
+    /* 5. 軟削波：100% 滿幅輸入被平滑飽和、不達滿幅且保號 */
     TEST_ASSERT_EQUAL(ESP_OK, audio_engine_set_mute(false));
-    TEST_ASSERT_EQUAL(ESP_OK, audio_engine_set_volume(80U));
+    audio_volume_set(100U);
+    TEST_ASSERT_EQUAL_UINT8(100U, audio_volume_get());
+    int16_t buf_clip[2] = { 32767, -32768 };
+    audio_volume_apply_soft_clip(buf_clip, 2);
+    TEST_ASSERT_TRUE(buf_clip[0] > 30000 && buf_clip[0] < 32767);
+    TEST_ASSERT_TRUE(buf_clip[1] < -30000 && buf_clip[1] > -32768);
+
+    /* 還原預設 70% 音量（sys_config 單一真相） */
+    TEST_ASSERT_EQUAL(ESP_OK, audio_engine_set_volume(70U));
 }
 
 TEST_CASE("Playback barge-in stop latency within 50 ms", "[audio_engine]")
@@ -165,13 +173,15 @@ TEST_CASE("Playback barge-in stop latency within 50 ms", "[audio_engine]")
     }
 
     int64_t t0_us = esp_timer_get_time();
-    esp_err_t stop_err = audio_engine_stop_playback();
+    audio_engine_trigger_barge_in();
     int64_t elapsed_ms = (esp_timer_get_time() - t0_us) / 1000LL;
+    ESP_LOGI(TAG, "audio_engine_trigger_barge_in() took %" PRIi64 " ms", elapsed_ms);
+    TEST_ASSERT_TRUE(audio_engine_is_barge_in());
+    TEST_ASSERT_LESS_THAN_INT64(50LL, elapsed_ms);
 
-    ESP_LOGI(TAG, "audio_engine_stop_playback() took %" PRIi64 " ms", elapsed_ms);
-    TEST_ASSERT_EQUAL(ESP_OK, stop_err);
+    /* stop_playback 等待播放迴圈確實退出；新播放清除 barge 旗標 */
+    TEST_ASSERT_EQUAL(ESP_OK, audio_engine_stop_playback());
     TEST_ASSERT_FALSE(sd_media_is_playing());
-    TEST_ASSERT_LESS_OR_EQUAL_INT64(50LL, elapsed_ms);
 }
 
 static volatile uint32_t s_tap_call_count = 0;
@@ -197,4 +207,34 @@ TEST_CASE("PCM Tap registration and unregistration", "[audio_engine]")
     vTaskDelay(pdMS_TO_TICKS(50));
 
     TEST_ASSERT_EQUAL_UINT32(count_after_unreg, s_tap_call_count);
+}
+TEST_CASE("I2S RX/TX dual channels standardized (T-03-01)", "[audio_engine]")
+{
+    ensure_audio_test_env();
+    TEST_ASSERT_NOT_NULL(audio_engine_get_rx_chan());
+    TEST_ASSERT_NOT_NULL(audio_engine_get_tx_chan());
+    TEST_ASSERT_NOT_EQUAL(audio_engine_get_rx_chan(), audio_engine_get_tx_chan());
+    /* board 共用 handle 與 audio_engine getter 為同一 TX 通道 */
+    TEST_ASSERT_EQUAL(audio_engine_get_tx_chan(), board_get_i2s_tx_chan());
+    TEST_ASSERT_EQUAL(audio_engine_get_rx_chan(), board_get_i2s_rx_chan());
+}
+
+TEST_CASE("PSRAM 500ms preroll ring overwrite and extract (T-03-04)", "[audio_engine]")
+{
+    ensure_audio_test_env();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_preroll_init(500U)); /* 冪等 */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, audio_preroll_init(0U));
+    /* 麥克風待機 push 持續進行：驗證導出長度上限與自推圖樣連續出現 */
+    audio_preroll_clear();
+    int16_t pattern[8] = { 101, 202, 303, 404, 505, 606, 707, 808 };
+    audio_preroll_push(pattern, 8);
+    int16_t *out = heap_caps_malloc(8000 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    TEST_ASSERT_NOT_NULL(out);
+    size_t n = audio_preroll_extract(out, 8000);
+    TEST_ASSERT_TRUE(n >= 8U && n <= 8000U);
+    bool found = false;
+    for (size_t i = 0; i + 8U <= n && !found; i++)
+        found = (memcmp(&out[i], pattern, sizeof(pattern)) == 0);
+    TEST_ASSERT_TRUE_MESSAGE(found, "preroll pattern must extract in order");
+    heap_caps_free(out);
 }

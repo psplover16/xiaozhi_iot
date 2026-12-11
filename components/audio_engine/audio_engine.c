@@ -1,6 +1,7 @@
 #include "audio_engine.h"
 #include "audio_engine_priv.h"
 #include "aec_ref.h"
+#include "audio_pcm_format.h"
 #include "board_bsp.h"
 
 #include <string.h>
@@ -15,22 +16,10 @@
 
 static const char *TAG = "audio_engine";
 
-/* 腳位相容定義：優先採用 board_config.h 巨集 */
-#ifndef BOARD_PIN_I2S_MIC_BCLK
-#define BOARD_PIN_I2S_MIC_BCLK  4
-#endif
-#ifndef BOARD_PIN_I2S_MIC_WS
-#define BOARD_PIN_I2S_MIC_WS    5
-#endif
-#ifndef BOARD_PIN_I2S_MIC_DIN
-#define BOARD_PIN_I2S_MIC_DIN   6
-#endif
-
 /* 錄音與 VAD 參數設定（16 kHz 16-bit 單聲道） */
 #define AUDIO_RX_SAMPLE_RATE    16000U
 #define AUDIO_CHUNK_FRAMES      512U
 #define AUDIO_PSRAM_BUF_BYTES   (320U * 1024U)
-#define AUDIO_PREROLL_SAMPLES   (6U * 512U) /* 192 ms @ 16 kHz 單聲道 */
 
 #define VAD_START_HOLD_MS       150U
 #define VAD_END_SILENCE_MS      800U
@@ -39,7 +28,6 @@ static const char *TAG = "audio_engine";
 #define VAD_MIN_MARGIN_RMS      140.0f
 
 typedef struct {
-    i2s_chan_handle_t       rx_chan;
     TaskHandle_t            io_task;
     QueueHandle_t           cmd_queue;
     SemaphoreHandle_t       buf_mutex;
@@ -52,10 +40,6 @@ typedef struct {
     int16_t                *psram_rec_buf;
     size_t                  rec_write_samples;
     size_t                  rec_max_samples;
-
-    int16_t                 preroll_buf[AUDIO_PREROLL_SAMPLES];
-    size_t                  preroll_head;
-    size_t                  preroll_count;
 
     float                   noise_floor_rms;
     bool                    in_speech;
@@ -84,71 +68,56 @@ static void append_psram_mono(const int16_t *mono_samples, size_t sample_count)
     size_t remain = s_rx.rec_max_samples - s_rx.rec_write_samples;
     size_t to_copy = (sample_count < remain) ? sample_count : remain;
     if (to_copy > 0U) {
-        memcpy(&s_rx.psram_rec_buf[s_rx.rec_write_samples],
-               mono_samples, to_copy * sizeof(int16_t));
+        memcpy(&s_rx.psram_rec_buf[s_rx.rec_write_samples], mono_samples,
+               to_copy * sizeof(int16_t));
         s_rx.rec_write_samples += to_copy;
     }
 }
 
-static void push_preroll_mono(const int16_t *samples, size_t count)
-{
-    for (size_t i = 0; i < count; i++) {
-        size_t pos = (s_rx.preroll_head + s_rx.preroll_count) % AUDIO_PREROLL_SAMPLES;
-        s_rx.preroll_buf[pos] = samples[i];
-        if (s_rx.preroll_count < AUDIO_PREROLL_SAMPLES) {
-            s_rx.preroll_count++;
-        } else {
-            s_rx.preroll_head = (s_rx.preroll_head + 1U) % AUDIO_PREROLL_SAMPLES;
-        }
-    }
-}
-
+/* T-03-04：喚醒觸發時將 500ms preroll 導出至錄音緩衝最前段。
+ * 呼叫端須持 buf_mutex；extract 同時清空環形緩衝。 */
 static void flush_preroll_to_psram(void)
 {
-    if (s_rx.preroll_count == 0U) return;
-    size_t first = AUDIO_PREROLL_SAMPLES - s_rx.preroll_head;
-    if (first >= s_rx.preroll_count) {
-        append_psram_mono(&s_rx.preroll_buf[s_rx.preroll_head], s_rx.preroll_count);
-    } else {
-        append_psram_mono(&s_rx.preroll_buf[s_rx.preroll_head], first);
-        append_psram_mono(&s_rx.preroll_buf[0], s_rx.preroll_count - first);
-    }
-    s_rx.preroll_head = 0U;
-    s_rx.preroll_count = 0U;
+    if (!s_rx.psram_rec_buf) return;
+    s_rx.rec_write_samples =
+        audio_preroll_extract(s_rx.psram_rec_buf, s_rx.rec_max_samples);
 }
 
 static void process_mono_vad(const int16_t *mono_pcm, size_t count, float override_rms)
 {
     if (mono_pcm == NULL || count == 0U) return;
+    local_recorder_push_mono(mono_pcm, count); /* T-03-06 非阻塞餵入 */
 
     float rms = (override_rms >= 0.0f) ? override_rms : calc_mono_rms(mono_pcm, count);
     uint32_t frame_ms = (uint32_t)((count * 1000U) / AUDIO_RX_SAMPLE_RATE);
     if (frame_ms == 0U) frame_ms = 1U;
 
     xSemaphoreTake(s_rx.vad_mutex, portMAX_DELAY);
-    float dyn_threshold = s_rx.noise_floor_rms * VAD_SNR_MULTIPLIER + VAD_MIN_MARGIN_RMS;
+    /* T-03-05：listening window 內閾值 +20% 防噪音誤觸 */
+    float dyn_threshold = (s_rx.noise_floor_rms * VAD_SNR_MULTIPLIER +
+                           VAD_MIN_MARGIN_RMS) *
+                          voice_chat_vad_threshold_scale();
     bool is_voice = (rms > dyn_threshold);
 
     if (!s_rx.in_speech) {
         if (!is_voice) {
             float alpha = (rms < s_rx.noise_floor_rms) ? 0.08f : 0.015f;
             s_rx.noise_floor_rms = (1.0f - alpha) * s_rx.noise_floor_rms + alpha * rms;
-            if (s_rx.noise_floor_rms < VAD_MIN_NOISE_FLOOR) {
+            if (s_rx.noise_floor_rms < VAD_MIN_NOISE_FLOOR)
                 s_rx.noise_floor_rms = VAD_MIN_NOISE_FLOOR;
-            }
         }
-        push_preroll_mono(mono_pcm, count);
+        audio_preroll_push(mono_pcm, count);
 
         if (is_voice) {
             s_rx.speech_hold_ms += frame_ms;
             if (s_rx.speech_hold_ms >= VAD_START_HOLD_MS) {
                 xSemaphoreTake(s_rx.buf_mutex, portMAX_DELAY);
-                s_rx.rec_write_samples = 0U;
                 flush_preroll_to_psram();
                 xSemaphoreGive(s_rx.buf_mutex);
 
                 s_rx.in_speech = true;
                 s_rx.silence_hold_ms = 0U;
+                (void)voice_chat_on_speech_start(); /* 窗內追問消費視窗 */
                 if (s_rx.event_cb) s_rx.event_cb(AUDIO_EVENT_SPEECH_START, 0);
             }
         } else {
@@ -188,16 +157,14 @@ static void process_dual_mic_fallback(const int16_t *stereo_pcm, size_t frames)
         int32_t r = stereo_pcm[i * 2U + 1U];
         sq_l += (uint64_t)(l * l);
         sq_r += (uint64_t)(r * r);
-        mono_chunk[i] = (int16_t)((l + r) >> 1);
+        mono_chunk[i] = audio_pcm_mix_mono((int16_t)l, (int16_t)r);
     }
     float rms_l = sqrtf((float)sq_l / (float)frames);
     float rms_r = sqrtf((float)sq_r / (float)frames);
     float max_ch = (rms_l > rms_r) ? rms_l : rms_r;
     float min_ch = (rms_l < rms_r) ? rms_l : rms_r;
     float combined = 0.5f * (rms_l + rms_r);
-    if (max_ch > 1.0f && (min_ch / max_ch) < 0.25f) {
-        combined *= 0.5f;
-    }
+    if (max_ch > 1.0f && (min_ch / max_ch) < 0.25f) combined *= 0.5f;
     process_mono_vad(mono_chunk, frames, combined);
 }
 
@@ -215,19 +182,14 @@ static void task_audio_io(void *arg)
             }
         }
         size_t bytes_read = 0;
-        esp_err_t ret = i2s_channel_read(s_rx.rx_chan, raw_i2s, sizeof(raw_i2s),
+        esp_err_t ret = i2s_channel_read(audio_engine_get_rx_chan(), raw_i2s, sizeof(raw_i2s),
                                          &bytes_read, pdMS_TO_TICKS(50));
         if (ret == ESP_OK && bytes_read == sizeof(raw_i2s)) {
-            for (size_t i = 0; i < AUDIO_CHUNK_FRAMES * 2U; i++) {
-                stereo_pcm[i] = (int16_t)(raw_i2s[i] >> 16);
-            }
-            audio_pcm_tap_cb_t tap_cb = s_rx.pcm_tap_cb;
-            if (tap_cb != NULL) {
-                tap_cb(stereo_pcm, AUDIO_CHUNK_FRAMES);
-            }
-            if (!s_rx.afe_mono_active) {
+            for (size_t i = 0; i < AUDIO_CHUNK_FRAMES * 2U; i++)
+                stereo_pcm[i] = audio_pcm_extract_inmp441(raw_i2s[i]);
+            if (s_rx.pcm_tap_cb != NULL) s_rx.pcm_tap_cb(stereo_pcm, AUDIO_CHUNK_FRAMES);
+            if (!s_rx.afe_mono_active)
                 process_dual_mic_fallback(stereo_pcm, AUDIO_CHUNK_FRAMES);
-            }
         }
     }
 }
@@ -256,28 +218,12 @@ esp_err_t audio_engine_init(voice_cmd_callback_t cb)
     if (!s_rx.psram_rec_buf) return ESP_ERR_NO_MEM;
     s_rx.rec_max_samples = AUDIO_PSRAM_BUF_BYTES / sizeof(int16_t);
 
-    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 6;
-    chan_cfg.dma_frame_num = AUDIO_CHUNK_FRAMES;
-    err = i2s_new_channel(&chan_cfg, NULL, &s_rx.rx_chan);
+    err = audio_preroll_init(500U);
     if (err != ESP_OK) return err;
-
-    i2s_std_config_t std_cfg = {
-        .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(AUDIO_RX_SAMPLE_RATE),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT,
-                                                        I2S_SLOT_MODE_STEREO),
-        .gpio_cfg = {
-            .mclk = I2S_GPIO_UNUSED,
-            .bclk = (gpio_num_t)BOARD_PIN_I2S_MIC_BCLK,
-            .ws   = (gpio_num_t)BOARD_PIN_I2S_MIC_WS,
-            .dout = I2S_GPIO_UNUSED,
-            .din  = (gpio_num_t)BOARD_PIN_I2S_MIC_DIN,
-            .invert_flags = {false, false, false},
-        },
-    };
-    err = i2s_channel_init_std_mode(s_rx.rx_chan, &std_cfg);
+    err = voice_chat_init();
     if (err != ESP_OK) return err;
-    err = i2s_channel_enable(s_rx.rx_chan);
+    (void)local_recorder_init(); /* 失敗僅停用錄音，不阻擋音訊引擎 */
+    err = audio_i2s_init();
     if (err != ESP_OK) return err;
 
     s_rx.initialized = true;

@@ -10,6 +10,9 @@
 extern "C" {
 #endif
 
+/* T-05-05: 註冊 /api/status 與 /dashboard（web_dashboard.c） */
+esp_err_t register_web_dashboard_routes(httpd_handle_t server);
+
 /* 註冊 /status 與 /api/control 控制路由 */
 esp_err_t web_api_register_routes(httpd_handle_t httpd);
 

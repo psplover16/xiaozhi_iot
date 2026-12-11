@@ -50,9 +50,12 @@ esp_err_t board_i2c_read(uint8_t dev_addr, uint8_t *data, size_t len);
 esp_err_t board_i2c_write_read(uint8_t dev_addr, const uint8_t *tx_data, size_t tx_len, uint8_t *rx_data, size_t rx_len);
 bool      board_i2c_is_device_online(uint8_t dev_addr);
 
-// I2S 通道 Handle 取得（由 board_init 建立，供 audio_engine 與 sd_media 共用）
+// I2S 通道 Handle 共用點：由 audio_engine (T-03-01) 建立後註冊，
+// sd_media 播放與 audio_tx_ctrl 經 getter 共用同一 TX 通道。
 i2s_chan_handle_t board_get_i2s_rx_chan(void);
 i2s_chan_handle_t board_get_i2s_tx_chan(void);
+void board_set_i2s_rx_chan(i2s_chan_handle_t chan);
+void board_set_i2s_tx_chan(i2s_chan_handle_t chan);
 
 // 校驗演算法
 uint16_t board_calc_crc16(const uint8_t *data, size_t len);

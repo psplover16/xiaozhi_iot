@@ -45,13 +45,13 @@ esp_err_t sgp41_measure_raw(float temp_c, float humi_rh, uint16_t *out_sraw_voc,
 void sgp41_algo_init(void);
 
 /**
- * @brief Feed raw SGP41 ticks (1 Hz) into Gas Index state machine to compute VOC/NOx indices (0..500).
+ * @brief Feed raw SGP41 ticks (1 Hz) into Gas Index state machine to compute VOC/NOx indices (1..500; algo clamps to [1,500]).
  */
 esp_err_t sgp41_algo_process_raw(uint16_t sraw_voc, uint16_t sraw_nox, bool conditioning_only,
                                  int32_t *out_voc_idx, int32_t *out_nox_idx);
 
 /**
- * @brief Read SGP41 with RH/T compensation (1 Hz cadence) and convert to VOC & NOx indices (0..500).
+ * @brief Read SGP41 with RH/T compensation (1 Hz cadence) and convert to VOC & NOx indices (1..500).
  */
 esp_err_t sgp41_get_indices(float temp_c, float humi_rh, int32_t *out_voc_idx, int32_t *out_nox_idx);
 

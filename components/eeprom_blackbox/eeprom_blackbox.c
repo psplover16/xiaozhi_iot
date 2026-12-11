@@ -179,8 +179,13 @@ esp_err_t eeprom_bb_push_record(const sensor_record_t *rec, uint8_t *out_alert_f
             err = ESP_ERR_INVALID_CRC;
     }
     if (err != ESP_OK) {
-        if (s_eeprom_ctx.slot_state[idx] != SLOT_PROCESSED)
-            s_eeprom_ctx.slot_state[idx] = SLOT_REPAIR;
+        /* T-02-04: 半截寫入（含回收已處理 slot）一律標 REPAIR 待
+         * 下一筆覆寫修復；原已處理紀錄可能已被破壞，valid_count
+         * 同步扣除，避免 status 把損壞 slot 當有效紀錄。 */
+        if (s_eeprom_ctx.slot_state[idx] == SLOT_PROCESSED &&
+            s_eeprom_ctx.valid_count > 0U)
+            s_eeprom_ctx.valid_count--;
+        s_eeprom_ctx.slot_state[idx] = SLOT_REPAIR;
         s_eeprom_ctx.write_idx = (uint16_t)idx;
         eeprom_unlock();
         return err;
@@ -253,7 +258,10 @@ esp_err_t eeprom_find_write_head(uint16_t *out_write_idx, uint16_t *out_total_co
     if (out_write_idx == NULL || out_total_count == NULL) return ESP_ERR_INVALID_ARG;
     if (!eeprom_lock()) return ESP_ERR_INVALID_STATE;
     *out_write_idx = s_eeprom_ctx.write_idx;
-    *out_total_count = s_eeprom_ctx.queue_count;
+    /* T-02-03: total = 歷史有效筆數（valid），非未同步筆數；
+     * 未同步數另由 eeprom_bb_get_unsynced_count() 取得。寫滿時
+     * write_idx 為下一候選 slot（可能不可寫，見 status.full）。 */
+    *out_total_count = s_eeprom_ctx.valid_count;
     eeprom_unlock();
     return ESP_OK;
 }

@@ -3,6 +3,7 @@ idf_component_register(
         "sensor_hub.c"
         "sensor_snapshot.c"
         "sensor_hub_core.c"
+        "sgp41_warn.c"
     INCLUDE_DIRS
         "include"
     REQUIRES
@@ -10,4 +11,6 @@ idf_component_register(
         board_bsp
         board_config
         lwip
+    PRIV_REQUIRES
+        esp_timer
 )
