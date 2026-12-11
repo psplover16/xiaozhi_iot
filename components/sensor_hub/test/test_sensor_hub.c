@@ -11,6 +11,8 @@
 #include "board_bsp.h"
 #include "env_sensors_drv.h"
 #include "sensor_hub.h"
+#include "sensor_snapshot.h"
+#include <math.h>
 
 static volatile uint32_t s_test_cb_count = 0;
 static sensor_record_t   s_test_last_rec = {0};
@@ -99,4 +101,48 @@ TEST_CASE("T-01-05 live cache snapshot is readable", "[sensor_hub][t0105]")
     sensor_live_cache_t cache = {0};
     TEST_ASSERT_EQUAL(ESP_OK, sensor_hub_get_live_cache(&cache));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, sensor_hub_get_live_cache(NULL));
+}
+
+TEST_CASE("T-01-06 snapshot peak capture, atomic reset and CRC32", "[sensor_hub][t0106]")
+{
+    sensor_snapshot_state_t st = {0};
+    sensor_live_cache_t cache = {0};
+    cache.current_temp = 26.25f; cache.current_humi = 55.25f;
+    cache.current_lux = 320U; cache.current_voc = 120U; cache.current_nox = 40U;
+    cache.sensor_status_mask = SENSOR_STATUS_SHT41_VALID | SENSOR_STATUS_SGP41_VALID |
+                               SENSOR_STATUS_GY30_VALID;
+    sensor_snapshot_note_sgp41(&st, 450U, 90U, true);   /* in-window spike */
+    sensor_snapshot_note_sgp41(&st, 500U, 500U, false); /* warmup: ignored */
+    sensor_record_t rec = {0};
+    TEST_ASSERT_TRUE(sensor_snapshot_build(&st, &cache, 1767225600U, true, &rec));
+    TEST_ASSERT_EQUAL_UINT32(32U, (uint32_t)sizeof(rec));
+    TEST_ASSERT_TRUE(sensor_record_crc32_valid(&rec));
+    TEST_ASSERT_EQUAL_INT16(263, rec.temperature); /* 26.25 x10, half up */
+    TEST_ASSERT_EQUAL_UINT16(553U, rec.humidity);
+    TEST_ASSERT_EQUAL_UINT16(450U, rec.peak_voc);
+    TEST_ASSERT_EQUAL_UINT16(120U, st.peak_voc); /* reset seeds current */
+    TEST_ASSERT_EQUAL_UINT16(0U, rec.seq_id);
+    TEST_ASSERT_TRUE(sensor_snapshot_build(&st, &cache, 1767225660U, true, &rec));
+    TEST_ASSERT_EQUAL_UINT16(1U, rec.seq_id);     /* seq increments */
+    TEST_ASSERT_EQUAL_UINT16(120U, rec.peak_voc); /* spike not carried over */
+}
+
+TEST_CASE("T-01-06 snapshot invalid channels never pin the peak", "[sensor_hub][t0106]")
+{
+    sensor_snapshot_state_t st = {0};
+    sensor_live_cache_t cache = {0};
+    cache.current_temp = NAN; cache.current_humi = 55.0f;
+    cache.current_voc = INVALID_VOC_VALUE; cache.current_nox = INVALID_NOX_VALUE;
+    cache.sensor_status_mask = SENSOR_STATUS_SHT41_VALID; /* SGP/GY30 invalid */
+    sensor_record_t rec = {0};
+    TEST_ASSERT_TRUE(sensor_snapshot_build(&st, &cache, 100U, true, &rec));
+    TEST_ASSERT_EQUAL_INT16(INVALID_TEMP_VALUE, rec.temperature);
+    TEST_ASSERT_EQUAL_UINT16(INVALID_HUMI_VALUE, rec.humidity);
+    TEST_ASSERT_EQUAL_UINT16(INVALID_VOC_VALUE, rec.voc_index);
+    TEST_ASSERT_EQUAL_UINT16(INVALID_VOC_VALUE, rec.peak_voc);
+    TEST_ASSERT_EQUAL_UINT32(0U, rec.timestamp); /* unsynced epoch floor */
+    TEST_ASSERT_EQUAL_UINT16(0U, rec.status_flags);
+    TEST_ASSERT_FALSE(st.peak_valid); /* not seeded with 0xFFFF */
+    TEST_ASSERT_FALSE(sensor_snapshot_build(&st, &cache, 1767225600U, true, NULL));
+    TEST_ASSERT_EQUAL_UINT16(1U, st.seq.next_seq); /* NULL consumed no seq */
 }

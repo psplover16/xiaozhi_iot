@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "sensor_hub.c"
+        "sensor_snapshot.c"
     INCLUDE_DIRS
         "include"
     REQUIRES

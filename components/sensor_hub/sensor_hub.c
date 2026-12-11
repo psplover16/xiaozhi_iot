@@ -6,6 +6,7 @@
  *        Sensor failure degrades that channel only (status mask).
  */
 #include "sensor_hub.h"
+#include "sensor_snapshot.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -27,14 +28,13 @@ static const char *TAG = "sensor_hub";
 #define HUB_TASK_CORE          0
 #define SGP41_WARMUP_SEC       45U
 #define SNTP_TIMEOUT_MS        10000U
-#define VALID_EPOCH_THRESHOLD  1704067200
 
 static sensor_new_record_cb s_cb = NULL;
 static TaskHandle_t s_task = NULL;
 static bool s_init = false, s_ds3231 = false, s_gy30 = false;
 static bool s_sht41 = false, s_sgp41 = false;
 static sensor_live_cache_t s_cache = {0};
-static seq_state_t s_seq = {0};
+static sensor_snapshot_state_t s_snap = {0};
 static volatile uint16_t s_sht_sec = SYS_CONFIG_DEFAULT_SHT41_SEC;
 static volatile uint16_t s_gy_sec = SYS_CONFIG_DEFAULT_GY30_SEC;
 static volatile uint16_t s_log_sec = SYS_CONFIG_DEFAULT_LOG_SEC;
@@ -49,28 +49,43 @@ void sensor_hub_set_intervals(uint16_t sht41_sec, uint16_t gy30_sec, uint16_t lo
 
 esp_err_t sensor_hub_get_live_cache(sensor_live_cache_t *out)
 {
-    if (out == NULL || s_cache.cache_mutex == NULL) return ESP_ERR_INVALID_ARG;
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    if (!s_init || s_cache.cache_mutex == NULL) return ESP_ERR_INVALID_STATE;
     sensor_cache_copy_snapshot(&s_cache, out);
     return ESP_OK;
 }
 
+static void cache_lock(void) { xSemaphoreTake(s_cache.cache_mutex, portMAX_DELAY); }
+static void cache_unlock(void) { xSemaphoreGive(s_cache.cache_mutex); }
+/* seq state is shared with snapshot allocation: serialize on
+ * cache_mutex once it exists (boot scan runs after hub init). */
+static bool seq_lock(void)
+{
+    if (s_cache.cache_mutex == NULL) return false;
+    cache_lock();
+    return true;
+}
+
 void sensor_hub_seq_observe(const sensor_record_t *rec)
 {
-    seq_state_observe_record(&s_seq, rec);
+    bool locked = seq_lock();
+    seq_state_observe_record(&s_snap.seq, rec);
+    if (locked) cache_unlock();
 }
 
 void sensor_hub_seq_init_from_scan(const sensor_record_t *recs, size_t count,
                                    const synced_watermark_t *wm)
 {
     size_t skipped = 0;
-    seq_state_init_from_scan(&s_seq, recs, count, wm, &skipped);
+    bool locked = seq_lock();
+    seq_state_init_from_scan(&s_snap.seq, recs, count, wm, &skipped);
+    uint32_t epoch = s_snap.seq.seq_epoch;
+    uint16_t next = s_snap.seq.next_seq;
+    if (locked) cache_unlock();
     ESP_LOGI(TAG, "seq continuation: epoch=%lu next=%u scanned=%u skipped_crc=%u",
-             (unsigned long)s_seq.seq_epoch, s_seq.next_seq,
+             (unsigned long)epoch, next,
              (unsigned)count, (unsigned)skipped);
 }
-
-static void cache_lock(void) { xSemaphoreTake(s_cache.cache_mutex, portMAX_DELAY); }
-static void cache_unlock(void) { xSemaphoreGive(s_cache.cache_mutex); }
 
 static void sample_sht41(uint32_t now)
 {
@@ -120,8 +135,11 @@ static void sample_sgp41(uint32_t now)
         cache_lock();
         s_cache.current_voc = (uint16_t)voc;
         s_cache.current_nox = (uint16_t)nox;
-        if ((uint16_t)voc > s_cache.window_peak_voc) s_cache.window_peak_voc = (uint16_t)voc;
-        if ((uint16_t)nox > s_cache.window_peak_nox) s_cache.window_peak_nox = (uint16_t)nox;
+        /* Warmup values are live-display only: they must not raise
+         * the archive peak (T-01-06). Mirror peaks for live readers. */
+        sensor_snapshot_note_sgp41(&s_snap, (uint16_t)voc, (uint16_t)nox, !warmup);
+        s_cache.window_peak_voc = s_snap.peak_voc;
+        s_cache.window_peak_nox = s_snap.peak_nox;
         s_cache.last_update_sgp41 = now;
         s_cache.sensor_status_mask &= (uint16_t)~SENSOR_STATUS_SGP41_VALID;
         if (warmup) s_cache.sensor_status_mask |= SENSOR_STATUS_SGP41_WARMUP;
@@ -141,38 +159,27 @@ static void sample_sgp41(uint32_t now)
 esp_err_t sensor_hub_build_record_snapshot(sensor_record_t *out)
 {
     if (out == NULL) return ESP_ERR_INVALID_ARG;
-    memset(out, 0, sizeof(*out));
+    /* Before init there is no mutex to take: fail without consuming
+     * a seq or resetting the peak window. */
+    if (!s_init || s_cache.cache_mutex == NULL) return ESP_ERR_INVALID_STATE;
     time_t now = time(NULL);
-    if (s_ds3231 && now < VALID_EPOCH_THRESHOLD) {
+    if (s_ds3231 && now < (time_t)SENSOR_SNAPSHOT_VALID_EPOCH_MIN) {
+        /* I2C resync outside the mutex so sampling is not blocked. */
         if (env_ds3231_sync_to_system() == ESP_OK) now = time(NULL);
     }
-    out->timestamp = (now > 0) ? (uint32_t)now : 0U;
     cache_lock();
-    uint16_t mask = s_cache.sensor_status_mask;
-    out->temperature = (mask & SENSOR_STATUS_SHT41_VALID)
-        ? (int16_t)(s_cache.current_temp * 10.0f) : INVALID_TEMP_VALUE;
-    out->humidity = (mask & SENSOR_STATUS_SHT41_VALID)
-        ? (uint16_t)(s_cache.current_humi * 10.0f) : INVALID_HUMI_VALUE;
-    out->lux = (mask & SENSOR_STATUS_GY30_VALID) ? s_cache.current_lux : 0U;
-    out->voc_index = (mask & SENSOR_STATUS_SGP41_VALID)
-        ? s_cache.current_voc : INVALID_VOC_VALUE;
-    out->nox_index = (mask & SENSOR_STATUS_SGP41_VALID)
-        ? s_cache.current_nox : INVALID_NOX_VALUE;
-    out->peak_voc = s_cache.window_peak_voc;
-    /* 原子重置視窗峰值為當前值，開啟下一歸檔週期 */
-    s_cache.window_peak_voc = s_cache.current_voc;
-    s_cache.window_peak_nox = s_cache.current_nox;
+    now = time(NULL); /* align timestamp with the snapshot instant */
+    bool synced = now >= (time_t)SENSOR_SNAPSHOT_VALID_EPOCH_MIN &&
+                  now <= (time_t)UINT32_MAX;
+    uint32_t ts = synced ? (uint32_t)now : 0U;
+    /* RTC flag = clock believed synced (DS3231/NTP) with a plausible
+     * epoch, not merely "DS3231 present" (OSF/garbage time excluded
+     * by the epoch floor in sensor_snapshot_build). */
+    bool ok = sensor_snapshot_build(&s_snap, &s_cache, ts, synced, out);
+    s_cache.window_peak_voc = s_snap.peak_voc;
+    s_cache.window_peak_nox = s_snap.peak_nox;
     cache_unlock();
-    if (mask & SENSOR_STATUS_SHT41_VALID) out->status_flags |= REC_FLAG_SHT41_VALID;
-    if (mask & SENSOR_STATUS_SGP41_VALID) out->status_flags |= REC_FLAG_SGP41_VALID;
-    if (mask & SENSOR_STATUS_GY30_VALID) out->status_flags |= REC_FLAG_GY30_VALID;
-    if (s_ds3231) out->status_flags |= REC_FLAG_RTC_SYNCED;
-    uint32_t epoch = 0; uint16_t seq = 0;
-    (void)seq_state_allocate(&s_seq, &epoch, &seq);
-    out->seq_id = seq;
-    sensor_record_set_epoch(out, epoch);
-    sensor_record_finalize_crc32(out);
-    return ESP_OK;
+    return ok ? ESP_OK : ESP_FAIL;
 }
 
 static void sensor_hub_task(void *arg)
@@ -212,9 +219,13 @@ esp_err_t sensor_hub_init(sensor_new_record_cb on_record_cb)
     if (s_sgp41) sgp41_algo_init();
     s_sgp_ticks = 0;
     cache_lock();
-    s_cache.current_temp = 0; s_cache.current_humi = 0;
+    s_cache.current_temp = 0; s_cache.current_humi = 0; s_cache.current_lux = 0;
     s_cache.current_voc = INVALID_VOC_VALUE; s_cache.current_nox = INVALID_NOX_VALUE;
+    s_cache.window_peak_voc = 0; s_cache.window_peak_nox = 0;
+    s_cache.last_update_sht41 = 0; s_cache.last_update_sgp41 = 0;
+    s_cache.last_update_gy30 = 0;
     s_cache.sensor_status_mask = s_ds3231 ? SENSOR_STATUS_RTC_VALID : 0U;
+    sensor_snapshot_reset_peaks(&s_snap); /* seq continuation preserved */
     cache_unlock();
     s_init = true;
     ESP_LOGI(TAG, "sensor_hub init RTC=%d GY30=%d SHT41=%d SGP41=%d",
