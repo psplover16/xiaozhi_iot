@@ -20,6 +20,15 @@ extern "C" {
 esp_err_t sgp41_init(void);
 
 /**
+ * @brief Convert compensation temp/humidity to SGP41 ticks
+ *        (datasheet scaling, rounded). Invalid/out-of-range inputs
+ *        fall back to SGP41_DEFAULT_COMP_* per channel. Pure
+ *        function; the same conversion builds the I2C packet.
+ */
+void sgp41_compensation_ticks(float temp_c, float humi_rh,
+                              uint16_t *out_ticks_humi, uint16_t *out_ticks_temp);
+
+/**
  * @brief Execute SGP41 conditioning (0x2612) for initial startup (<= 10s), returns VOC raw ticks.
  */
 esp_err_t sgp41_execute_conditioning(float temp_c, float humi_rh, uint16_t *out_sraw_voc);

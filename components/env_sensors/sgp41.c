@@ -30,14 +30,22 @@ static void sgp41_sanitize_compensation(float temp_c, float humi_rh, float *out_
     *out_rh = humi_ok ? humi_rh : SGP41_DEFAULT_COMP_HUMI_RH;
 }
 
-static void sgp41_build_comp_packet(uint16_t cmd, float temp_c, float humi_rh, uint8_t tx_buf[8])
+void sgp41_compensation_ticks(float temp_c, float humi_rh,
+                              uint16_t *out_ticks_humi, uint16_t *out_ticks_temp)
 {
     float safe_t = SGP41_DEFAULT_COMP_TEMP_C;
     float safe_rh = SGP41_DEFAULT_COMP_HUMI_RH;
     sgp41_sanitize_compensation(temp_c, humi_rh, &safe_t, &safe_rh);
+    if (out_ticks_humi != NULL)
+        *out_ticks_humi = (uint16_t)((safe_rh * 65535.0f / 100.0f) + 0.5f);
+    if (out_ticks_temp != NULL)
+        *out_ticks_temp = (uint16_t)(((safe_t + 45.0f) * 65535.0f / 175.0f) + 0.5f);
+}
 
-    uint16_t ticks_humi = (uint16_t)((safe_rh * 65535.0f / 100.0f) + 0.5f);
-    uint16_t ticks_temp = (uint16_t)(((safe_t + 45.0f) * 65535.0f / 175.0f) + 0.5f);
+static void sgp41_build_comp_packet(uint16_t cmd, float temp_c, float humi_rh, uint8_t tx_buf[8])
+{
+    uint16_t ticks_humi = 0, ticks_temp = 0;
+    sgp41_compensation_ticks(temp_c, humi_rh, &ticks_humi, &ticks_temp);
 
     tx_buf[0] = (uint8_t)((cmd >> 8) & 0xFFU);
     tx_buf[1] = (uint8_t)(cmd & 0xFFU);
