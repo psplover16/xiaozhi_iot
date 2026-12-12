@@ -11,14 +11,11 @@
 extern "C" {
 #endif
 /* G-06A cloud protocol, device side (pure, host-testable). server_url
- * is an API Base URL. POST {base}/v1/records/batch (JSON v1, <=50,
- * ACK-gated), POST {base}/v1/voice/chat (raw PCM, G-07), GET
- * {base}/v1/health (test-connection probe: Base URL/Token/schema only,
- * NO sensor data, never deletes/marks; backend G-06B). Every request:
- * Authorization: Bearer <token> + X-Device-Id xiaozhi-<12 hex eFuse
- * MAC>; Token never logged. UnACKed data is never deleted: 2xx with
- * missing/malformed/non-prefix ACK = unconfirmed, retain and
- * retransmit same seq range (backend dedups device/epoch/seq). */
+ * is an API Base URL: POST {base}/v1/records/batch (JSON v1, <=50,
+ * ACK-gated), POST {base}/v1/voice/chat, GET {base}/v1/health (probe
+ * only, no sensor data). Authorization: Bearer + X-Device-Id
+ * xiaozhi-<12 hex MAC>; Token never logged. UnACKed data is never
+ * deleted: bad/non-prefix ACK = unconfirmed, retain + retransmit. */
 
 #define CLOUD_SCHEMA_VERSION   1U
 #define CLOUD_BATCH_MAX        50U
@@ -84,9 +81,10 @@ static inline uint32_t cloud_backoff_ms(uint32_t attempt)
     return 5000U << attempt; /* 5,10,20,40,80,160 s */
 }
 
-/* Uploadable prefix: single seq_epoch (never straddles 65535->0 wrap;
- * remainder peeked again after ACK), <=50, stops before first
- * CRC32-invalid record (never uploaded/skipped/deleted here). */
+/* Uploadable prefix: single epoch (no 65535->0 straddle), <=50,
+ * stops before CRC-invalid and before any seq gap/duplicate/
+ * regression (backend needs contiguity; a gap truncates here
+ * instead of 422-poisoning every retry). Remainder re-peeked. */
 static inline size_t cloud_segment_len(const sensor_record_t *recs,
                                        size_t count)
 {
@@ -95,7 +93,9 @@ static inline size_t cloud_segment_len(const sensor_record_t *recs,
     uint32_t epoch = sensor_record_get_epoch(&recs[0]);
     size_t n = 0;
     while (n < count && sensor_record_get_epoch(&recs[n]) == epoch &&
-           sensor_record_crc32_valid(&recs[n])) {
+           sensor_record_crc32_valid(&recs[n]) &&
+           (n == 0U || (uint32_t)recs[n].seq_id ==
+                           (uint32_t)recs[n - 1U].seq_id + 1U)) {
         n++;
     }
     return n;
@@ -120,9 +120,10 @@ static inline void cloud_fmt_x10(char *buf, size_t len, int32_t v10)
              (long)(a / 10), (long)(a % 10));
 }
 
-/* JSON v1 body for one segment. Deterministic (same segment -> same
- * bytes/batch_id) so lost-ACK retransmit is idempotent. Invalid
- * values -> null. Returns length or -1. */
+/* JSON v1 body, deterministic (idempotent retransmit). Invalid or
+ * out-of-backend-range values -> null (temp -40..125C, humi
+ * 0..100%RH, indices 0..500): one bad field never 422-poisons the
+ * batch. Returns length or -1. */
 static inline int cloud_batch_build_json(const sensor_record_t *recs,
                                          size_t count,
                                          const char *device_id,
@@ -147,15 +148,15 @@ static inline int cloud_batch_build_json(const sensor_record_t *recs,
     for (size_t i = 0; i < count && pos >= 0; i++) {
         const sensor_record_t *r = &recs[i];
         char temp[16], humi[16], voc[8], nox[8], peak[8];
-        if (r->temperature == INVALID_TEMP_VALUE) strcpy(temp, "null");
+        if (r->temperature < -400 || r->temperature > 1250) strcpy(temp, "null");
         else cloud_fmt_x10(temp, sizeof(temp), r->temperature);
-        if (r->humidity == INVALID_HUMI_VALUE) strcpy(humi, "null");
+        if (r->humidity > 1000U) strcpy(humi, "null");
         else cloud_fmt_x10(humi, sizeof(humi), r->humidity);
-        if (r->voc_index == INVALID_VOC_VALUE) strcpy(voc, "null");
+        if (r->voc_index > 500U) strcpy(voc, "null");
         else snprintf(voc, sizeof(voc), "%u", (unsigned)r->voc_index);
-        if (r->nox_index == INVALID_NOX_VALUE) strcpy(nox, "null");
+        if (r->nox_index > 500U) strcpy(nox, "null");
         else snprintf(nox, sizeof(nox), "%u", (unsigned)r->nox_index);
-        if (r->peak_voc == INVALID_VOC_VALUE) strcpy(peak, "null");
+        if (r->peak_voc > 500U) strcpy(peak, "null");
         else snprintf(peak, sizeof(peak), "%u", (unsigned)r->peak_voc);
         pos = cloud_append(
             out, out_len, pos,

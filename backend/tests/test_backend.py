@@ -168,3 +168,53 @@ def test_unconfigured_token_503(tmp_path, monkeypatch):
     app = create_app(db_path=str(tmp_path / "x.db"))
     with TestClient(app) as c:
         assert c.get("/v1/health", headers=HEADERS).status_code == 503
+
+
+def test_payload_conflict_409_no_ack_rollback(client):
+    assert post(client, batch(0, 10, 2)).status_code == 200
+    # Same (device, epoch, seq) but different payload: 409, no ACK
+    # fields, original retained, new prefix record rolled back.
+    body = batch(0, 9, 3)  # seq 9 new, 10/11 conflict candidates
+    body["records"][1] = record(10, temperature_c=30.0)
+    r = post(client, body)
+    assert r.status_code == 409
+    assert "accepted_count" not in r.json()
+    assert client.store.count(DEVICE) == 2  # seq 9 rolled back
+    # Identical retransmit still earns the same ACK (not a conflict).
+    assert post(client, batch(0, 10, 2)).status_code == 200
+
+
+def test_oversized_body_413(client):
+    big = b'{"pad":"' + b"x" * (64 * 1024) + b'"}'
+    r = client.post("/v1/records/batch", content=big,
+                    headers={**HEADERS,
+                             "Content-Type": "application/json"})
+    assert r.status_code == 413
+    assert client.store.count() == 0
+
+
+def test_bad_token_hash_format_fails_startup(tmp_path, monkeypatch):
+    with pytest.raises(ValueError):
+        create_app(db_path=str(tmp_path / "x.db"), token_sha256="xyz")
+    monkeypatch.setenv("XIAOZHI_CLOUD_TOKEN_SHA256", "not-hex")
+    monkeypatch.delenv("XIAOZHI_CLOUD_TOKEN", raising=False)
+    with pytest.raises(ValueError):
+        create_app(db_path=str(tmp_path / "y.db"))
+
+
+def test_commit_failure_rolls_back_no_ack(client, monkeypatch):
+    store = client.store
+    real_conn = store._conn
+
+    class FailingCommit:
+        def __getattr__(self, name):
+            return getattr(real_conn, name)
+
+        def commit(self):
+            raise sqlite3.Error("commit boom")
+
+    monkeypatch.setattr(store, "_conn", FailingCommit())
+    r = post(client, batch(0, 10, 2))
+    assert r.status_code == 500  # accepted=0, no ACK
+    monkeypatch.setattr(store, "_conn", real_conn)
+    assert store.count(DEVICE) == 0  # rolled back, nothing stored

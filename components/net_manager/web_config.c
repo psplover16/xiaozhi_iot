@@ -35,6 +35,7 @@ static httpd_handle_t s_httpd = NULL;
 
 static esp_err_t http_get_root_handler(httpd_req_t *req)
 {
+    if (!web_api_require_config_access(req)) return ESP_OK; /* 403 sent */
     net_ap_note_user_activity(); /* page load = actual operation */
     return web_api_send_static(req, index_html_start, index_html_end,
                                "text/html; charset=utf-8",
@@ -57,6 +58,7 @@ static esp_err_t http_get_js_handler(httpd_req_t *req)
 
 static esp_err_t http_get_config_handler(httpd_req_t *req)
 {
+    if (!web_api_require_config_access(req)) return ESP_OK; /* 403 sent */
     net_ap_note_user_activity(); /* loaded once per page view, not polled */
     sys_config_t cfg;
     net_mgr_get_config_copy(&cfg);
@@ -79,21 +81,45 @@ static esp_err_t send_text_status(httpd_req_t *req, const char *status,
     return httpd_resp_send(req, text, HTTPD_RESP_USE_STRLEN);
 }
 
+typedef struct {
+    const char *body;
+    char *err_msg;
+    size_t err_len;
+} web_save_ctx_t;
+
+/* Runs under the config mutex (net_mgr_update_config). */
+static esp_err_t web_save_mutator(sys_config_t *candidate, void *vctx)
+{
+    web_save_ctx_t *ctx = (web_save_ctx_t *)vctx;
+    if (web_form_apply(ctx->body, candidate, ctx->err_msg,
+                       ctx->err_len) != ESP_OK ||
+        web_config_validate(candidate, ctx->err_msg,
+                            ctx->err_len) != ESP_OK) {
+        return ESP_ERR_INVALID_ARG; /* -> HTTP 400, nothing saved */
+    }
+    return ESP_OK;
+}
+
 static esp_err_t http_post_save_handler(httpd_req_t *req)
 {
+    if (!web_api_require_config_access(req)) return ESP_OK; /* 403 sent */
     net_ap_note_user_activity(); /* save attempt; failure keeps AP open */
     char body[POST_MAX_BODY_LEN + 1U];
     if (!web_api_recv_post_body(req, body, sizeof(body))) {
         return send_text_status(req, HTTPD_400, "Invalid body");
     }
+    /* RMW under the config mutex: form apply + validate + NVS + RAM
+     * atomic vs switch/volume updates (no lost fields). */
+    char err_msg[96] = "";
+    web_save_ctx_t ctx = {.body = body, .err_msg = err_msg,
+                          .err_len = sizeof(err_msg)};
     sys_config_t candidate;
-    net_mgr_get_config_copy(&candidate);
-    char err_msg[96];
-    if (web_form_apply(body, &candidate, err_msg, sizeof(err_msg)) != ESP_OK ||
-        web_config_validate(&candidate, err_msg, sizeof(err_msg)) != ESP_OK) {
+    esp_err_t upd = net_mgr_update_config(web_save_mutator, &ctx,
+                                          &candidate);
+    if (upd == ESP_ERR_INVALID_ARG) {
         return send_text_status(req, HTTPD_400, err_msg);
     }
-    if (net_mgr_save_config(&candidate) != ESP_OK) {
+    if (upd != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                             "NVS save failed");
         return ESP_FAIL;
@@ -112,6 +138,7 @@ static esp_err_t http_post_save_handler(httpd_req_t *req)
  * so unsynced records can never be deleted/marked by testing. */
 static esp_err_t http_post_test_connection_handler(httpd_req_t *req)
 {
+    if (!web_api_require_config_access(req)) return ESP_OK; /* 403 sent */
     net_ap_note_user_activity();
     char msg[160];
     bool ok = cloud_test_connection(msg, sizeof(msg));
@@ -127,6 +154,7 @@ static esp_err_t http_post_test_connection_handler(httpd_req_t *req)
 
 static esp_err_t http_post_switch_handler(httpd_req_t *req)
 {
+    if (!web_api_require_config_access(req)) return ESP_OK; /* 403 sent */
     net_ap_note_user_activity();
     char body[256];
     if (!web_api_recv_post_body(req, body, sizeof(body))) {

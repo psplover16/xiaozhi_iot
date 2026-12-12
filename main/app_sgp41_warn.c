@@ -19,12 +19,12 @@ static bool warn_audio_busy(void)
     return app_voice_is_audio_busy(NULL) || local_recorder_is_running();
 }
 
-static void play_beep(void)
+static bool play_beep(void)
 {
     uint32_t frames = BEEP_RATE * BEEP_MS / 1000U;
     size_t bytes = 44U + frames * 2U;
     uint8_t *wav = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
-    if (!wav) { ESP_LOGW(TAG, "beep alloc failed"); return; }
+    if (!wav) { ESP_LOGW(TAG, "beep alloc failed"); return false; }
     memcpy(wav, "RIFF", 4);
     uint32_t riff = (uint32_t)bytes - 8U;
     memcpy(wav + 4, &riff, 4);
@@ -44,18 +44,21 @@ static void play_beep(void)
         bool tone = ms < 200U || (ms >= 300U && ms < 500U);
         pcm[i] = tone ? (int16_t)(9000.0 * sin(2.0 * M_PI * 880.0 * i / BEEP_RATE)) : 0;
     }
-    esp_err_t err = audio_engine_play_tts_mem(wav, bytes, "audio/wav");
-    if (err != ESP_OK) ESP_LOGW(TAG, "beep play failed: %s", esp_err_to_name(err));
+    /* Busy state machine: beep claims only from IDLE, so it never
+     * interrupts TTS/music and never opens the listening window.
+     * False (busy/failed) leaves the cooldown unconsumed for retry. */
+    bool ok = app_voice_play_beep(wav, bytes);
+    if (!ok) ESP_LOGW(TAG, "beep deferred (audio busy or play failed)");
     heap_caps_free(wav);
+    return ok;
 }
 
-static void on_sgp41_warn(bool warning, bool beep_due)
+static bool on_sgp41_warn(bool warning, bool beep_due)
 {
     oled_ui_set_sgp41_warning(warning);
-    if (beep_due) {
-        ESP_LOGW(TAG, "SGP41 air-quality warning beep");
-        play_beep();
-    }
+    if (!beep_due) return false;
+    ESP_LOGW(TAG, "SGP41 air-quality warning beep");
+    return play_beep(); /* commit cooldown only on success */
 }
 
 void app_sgp41_warn_init(const sys_config_t *cfg)

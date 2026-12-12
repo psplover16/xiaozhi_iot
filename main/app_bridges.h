@@ -6,6 +6,7 @@
 #include "esp_err.h"
 #include "system_types.h"
 #include "audio_engine.h"
+#include "audio_busy_core.h"
 #include "net_manager.h"
 #include "sensor_hub.h"
 
@@ -39,7 +40,13 @@ bool      app_storage_get_latest_snapshot(sensor_record_t *out_rec, env_stats_t 
  * ============================================================================ */
 void      app_voice_on_audio_event(audio_event_t event, size_t pcm_bytes);
 void      app_voice_on_command(voice_cmd_id_t cmd);
-void      app_voice_on_tts_finished(audio_tts_finish_t result);
+void      app_voice_on_tts_finished_gen(audio_tts_finish_t result,
+                                        uint32_t gen);
+bool      app_voice_play_beep(const uint8_t *wav, size_t len);
+uint32_t  app_busy_claim(audio_busy_kind_t kind, bool preempt);
+bool      app_busy_finish(uint32_t gen);
+void      app_busy_stop(void);
+audio_busy_kind_t app_busy_kind_reconciled(void);
 esp_err_t app_voice_on_tts_ready(const uint8_t *audio_data, size_t audio_len,
                                  const char *content_type, void *ctx);
 esp_err_t app_voice_on_play_file(const char *filepath, void *ctx);

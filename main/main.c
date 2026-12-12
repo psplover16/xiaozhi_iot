@@ -15,7 +15,6 @@
 #include "esp_log.h"
 #include "esp_err.h"
 #include "nvs_flash.h"
-#include "nvs.h"
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "esp_psram.h"
@@ -87,6 +86,7 @@ static void on_config_saved_cb(const sys_config_t *cfg, void *ctx)
     if (net_manager_get_wifi_state() == WIFI_CONN_STATE_CONNECTED)
         start_time_sync(cfg);
     app_sgp41_warn_apply_cfg(cfg);
+    oled_ui_set_auto_dimming(cfg->auto_dimming_en != 0U);
     eeprom_bb_status_t st;
     eeprom_bb_get_status(&st);
     uint8_t flags = STORAGE_ALERT_NONE;
@@ -116,20 +116,10 @@ static void print_boot_memory_report(void)
  * watermark 缺失保守視為未同步；hub init 後、task 前執行。 */
 static void boot_seq_continuation(void)
 {
+    /* watermark 單一真相：eeprom 模組已載入（含 CRC/新舊格式與
+     * synced/flushed 各自 epoch），main 不再自行解析 NVS。 */
     synced_watermark_t wm = {0};
-    nvs_handle_t nvs;
-    if (nvs_open("seq_wm", NVS_READONLY, &nvs) == ESP_OK) {
-        uint32_t epoch = 0; uint16_t synced = 0, flushed = 0;
-        if (nvs_get_u32(nvs, "epoch", &epoch) == ESP_OK &&
-            nvs_get_u16(nvs, "synced", &synced) == ESP_OK &&
-            nvs_get_u16(nvs, "flushed", &flushed) == ESP_OK) {
-            wm.seq_epoch = wm.synced_epoch = wm.flushed_epoch = epoch;
-            wm.synced_valid = wm.flushed_valid = wm.valid = true;
-            wm.last_synced_seq = synced;
-            wm.last_flushed_seq = flushed;
-        }
-        nvs_close(nvs);
-    }
+    eeprom_bb_get_watermark(&wm);
     sensor_hub_seq_init_from_scan(NULL, 0, wm.valid ? &wm : NULL);
     size_t scanned = 0;
     uint16_t total = eeprom_bb_get_record_count();
@@ -204,6 +194,7 @@ void app_main(void)
         ESP_LOGW(TAG, "SD not mounted: degraded storage mode");
     init_step("sensor_hub", sensor_hub_init(app_storage_on_sensor_record));
     boot_seq_continuation();
+    sensor_hub_seq_reserve_boot(); /* high-water 區塊預留，防 seq 重用 */
 
     /* 5. sensor hub（Core 0） */
     init_step("sensor_hub_task", sensor_hub_start_task());
@@ -211,7 +202,7 @@ void app_main(void)
     /* 6. audio（Core 1）+ 離線語音識別橋接 */
     init_step("audio_engine", audio_engine_init(app_voice_on_command));
     audio_engine_register_event_cb(app_voice_on_audio_event);
-    audio_engine_register_tts_finished_cb(app_voice_on_tts_finished);
+    audio_engine_register_tts_finished_gen_cb(app_voice_on_tts_finished_gen);
     init_step("audio_task", audio_engine_start_task());
     init_step("sr_bridge", app_sr_bridge_init());
 

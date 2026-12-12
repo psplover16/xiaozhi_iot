@@ -16,6 +16,8 @@ static TaskHandle_t s_task;
 static oled_ui_state_t s_ui;
 static bool s_dirty = true;
 static uint32_t s_raw_lux = 100;
+static bool s_lux_valid;      /* dimmer only consumes valid GY-30 lux */
+static bool s_auto_dimming = true;
 
 static void compose_locked(void)
 {
@@ -40,7 +42,8 @@ static void task_oled_ui(void *arg)
                 compose_locked();
                 flush = true;
             }
-            if ((s_ui.frame % 10U) == 0U) oled_dimmer_update_lux(s_raw_lux);
+            if ((s_ui.frame % 10U) == 0U && s_auto_dimming && s_lux_valid)
+                oled_dimmer_update_lux(s_raw_lux);
             xSemaphoreGive(s_mutex);
         }
         if (flush && oled_ssd1306_is_online()) (void)oled_ssd1306_flush();
@@ -84,7 +87,9 @@ void oled_ui_update_sensor(const sensor_record_t *rec, const env_stats_t *stats)
     if (rec) {
         s_ui.record = *rec;
         s_ui.has_record = true;
-        if (rec->status_flags & REC_FLAG_GY30_VALID) s_raw_lux = rec->lux;
+        if (rec->status_flags & REC_FLAG_GY30_VALID) {
+            s_raw_lux = rec->lux; s_lux_valid = true;
+        }
     }
     if (stats) { s_ui.stats = *stats; s_ui.has_stats = true; }
     UI_UNLOCK();
@@ -96,8 +101,9 @@ void oled_ui_update_live(const sensor_live_cache_t *live)
     s_ui.live = *live;
     s_ui.live.cache_mutex = NULL;
     s_ui.has_live = true;
-    if (live->sensor_status_mask & SENSOR_STATUS_GY30_VALID)
-        s_raw_lux = live->current_lux;
+    if (live->sensor_status_mask & SENSOR_STATUS_GY30_VALID) {
+        s_raw_lux = live->current_lux; s_lux_valid = true;
+    }
     UI_UNLOCK();
 }
 
@@ -120,6 +126,15 @@ void oled_ui_adjust_contrast_by_lux(uint32_t lux)
 {
     if (!UI_LOCK()) return;
     s_raw_lux = lux;
+    s_lux_valid = true; /* caller passes valid GY-30 lux only */
+    xSemaphoreGive(s_mutex);
+}
+
+void oled_ui_set_auto_dimming(bool enabled)
+{
+    if (!UI_LOCK()) return;
+    s_auto_dimming = enabled;
+    oled_dimmer_set_enabled(enabled); /* I2C under UI lock, as in task */
     xSemaphoreGive(s_mutex);
 }
 

@@ -27,6 +27,9 @@ int     oled_dimmer_step(oled_dimmer_t *d, uint32_t lux, uint32_t now_ms);
 uint8_t oled_dimmer_contrast(const oled_dimmer_t *d);
 /* Device entry: feeds lux, sends 0x81 only on an actual change. */
 void    oled_dimmer_update_lux(uint32_t lux);
+/* auto_dimming_en wiring: disabled restores indoor contrast and
+ * ignores lux; re-enabling re-applies from the next sample. */
+void    oled_dimmer_set_enabled(bool enabled);
 #ifdef __cplusplus
 }
 #endif

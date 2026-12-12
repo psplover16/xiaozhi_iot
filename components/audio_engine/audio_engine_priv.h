@@ -29,9 +29,11 @@ void audio_tx_ctrl_clear_tts_abort(void);
 
 /** G-07：佇列 PSRAM TTS buffer（fmt=sd_media audio_format_t 值）；
  * ESP_OK 時 ownership 轉移至 TX 任務，播畢/打斷/取代後釋放並發 finished。 */
-esp_err_t audio_tx_ctrl_queue_tts_mem(uint8_t *buf, size_t len, int fmt);
+esp_err_t audio_tx_ctrl_queue_tts_mem(uint8_t *buf, size_t len, int fmt,
+                                      uint32_t gen);
 bool audio_tx_ctrl_is_busy(void);
-void audio_tts_mem_notify_finished(audio_tts_finish_t result);
+void audio_tts_mem_notify_finished(audio_tts_finish_t result,
+                                   uint32_t gen);
 
 /** 接收 ESP-AFE 降噪、回音消除與 AGC 增益後的 16-bit 單聲道 PCM 進行 VAD 與 PSRAM 錄音 */
 void audio_engine_push_afe_mono(const int16_t *mono_pcm, size_t sample_count);

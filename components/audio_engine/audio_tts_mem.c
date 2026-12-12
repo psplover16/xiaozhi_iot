@@ -13,6 +13,7 @@
 #include "sd_media.h"
 
 #include <string.h>
+#include <stdatomic.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -24,7 +25,9 @@ _Static_assert(AUDIO_TTS_FMT_WAV == AUDIO_FMT_WAV &&
                AUDIO_TTS_FMT_MP3 == AUDIO_FMT_MP3,
                "tts core format codes must match sd_media audio_format_t");
 
-static audio_tts_finished_cb_t s_finished_cb = NULL;
+static audio_tts_finished_cb_t     s_finished_cb = NULL;
+static audio_tts_finished_gen_cb_t s_finished_gen_cb = NULL;
+static _Atomic uint32_t            s_auto_gen = 0x80000000U;
 static SemaphoreHandle_t       s_submit_mutex = NULL;
 
 void audio_engine_register_tts_finished_cb(audio_tts_finished_cb_t cb)
@@ -32,15 +35,34 @@ void audio_engine_register_tts_finished_cb(audio_tts_finished_cb_t cb)
     s_finished_cb = cb;
 }
 
-/* TX 任務（Core 1）呼叫；cb 內不得阻塞或回呼 play_tts_mem。 */
-void audio_tts_mem_notify_finished(audio_tts_finish_t result)
+void audio_engine_register_tts_finished_gen_cb(
+    audio_tts_finished_gen_cb_t cb)
 {
-    ESP_LOGI(TAG, "tts finished: %d", (int)result);
-    if (s_finished_cb != NULL) s_finished_cb(result);
+    s_finished_gen_cb = cb;
+}
+
+/* TX 任務（Core 1）呼叫；cb 內不得阻塞或回呼 play_tts_mem。 */
+void audio_tts_mem_notify_finished(audio_tts_finish_t result, uint32_t gen)
+{
+    ESP_LOGI(TAG, "tts finished: %d gen=%lu", (int)result,
+             (unsigned long)gen);
+    if (s_finished_gen_cb != NULL) {
+        s_finished_gen_cb(result, gen);
+    } else if (s_finished_cb != NULL) {
+        s_finished_cb(result);
+    }
 }
 
 esp_err_t audio_engine_play_tts_mem(const uint8_t *data, size_t len,
                                     const char *content_type)
+{
+    uint32_t gen = atomic_fetch_add(&s_auto_gen, 1U);
+    return audio_engine_play_tts_mem_tagged(data, len, content_type, gen);
+}
+
+esp_err_t audio_engine_play_tts_mem_tagged(const uint8_t *data, size_t len,
+                                           const char *content_type,
+                                           uint32_t gen)
 {
     int fmt = AUDIO_TTS_FMT_UNKNOWN;
     switch (audio_tts_validate(data, len, content_type, &fmt)) {
@@ -76,7 +98,7 @@ esp_err_t audio_engine_play_tts_mem(const uint8_t *data, size_t len,
      * 以 REPLACED 釋放並發 finished，保證不洩漏、只播最新一輪。 */
     if (sd_media_is_playing() || audio_tx_ctrl_is_busy())
         (void)audio_engine_stop_playback();
-    esp_err_t err = audio_tx_ctrl_queue_tts_mem(copy, len, fmt);
+    esp_err_t err = audio_tx_ctrl_queue_tts_mem(copy, len, fmt, gen);
     if (err != ESP_OK) heap_caps_free(copy);
     xSemaphoreGive(s_submit_mutex);
     return err;

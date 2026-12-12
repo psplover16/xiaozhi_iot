@@ -201,3 +201,23 @@ void eeprom_bb_reset_pointer(void)
                  esp_err_to_name(err));
     eeprom_unlock();
 }
+
+/* ---- 警告通知解鎖派發（審查修復：cb 內回呼 get_unsynced_count
+ * 不再因持非遞迴 mutex 重入死鎖） ---- */
+void eeprom_warn_capture_locked(eeprom_warn_note_t *note, bool full)
+{
+    note->cb = s_eeprom_ctx.warn_cb;
+    note->unsynced = s_eeprom_ctx.queue_count;
+    note->full = full;
+    note->legacy = s_eeprom_ctx.legacy_pending;
+    note->pending = note->cb != NULL;
+    ESP_LOGW(TAG, "EEPROM unsynced=%u/%u full=%d legacy=%d",
+             note->unsynced, (unsigned)EEPROM_MAX_RECORDS,
+             (int)full, (int)note->legacy);
+}
+
+void eeprom_warn_dispatch(const eeprom_warn_note_t *note)
+{
+    if (note != NULL && note->pending && note->cb != NULL)
+        note->cb(note->unsynced, note->full, note->legacy);
+}

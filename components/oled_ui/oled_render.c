@@ -41,19 +41,20 @@ void oled_render_top(const oled_ui_state_t *s)
     oled_fb_draw_str(0, 2, left, false);
 
     char right[24] = "";
-    if (s->alert_flags & STORAGE_ALERT_SD_FULL)
-        snprintf(right, sizeof(right), "!SD FULL");
-    else if (s->alert_flags & STORAGE_ALERT_SD_LOW)
-        snprintf(right, sizeof(right), "!SD LOW");
-    else if ((s->alert_flags & STORAGE_ALERT_EEPROM_WARN) && blink)
-        snprintf(right, sizeof(right), "!90%%");
+    const char *storage = NULL;
+    if (s->alert_flags & STORAGE_ALERT_SD_FULL) storage = "!SD FULL";
+    else if (s->alert_flags & STORAGE_ALERT_SD_LOW) storage = "!SD LOW";
+    else if (s->alert_flags & STORAGE_ALERT_EEPROM_WARN) storage = "!90%";
+    /* !AIR must never be permanently masked by a storage warning:
+     * when both are active they alternate on the 500 ms blink. */
+    if (s->sgp41_warning && storage != NULL)
+        snprintf(right, sizeof(right), "%s", blink ? storage : "!AIR");
     else if (s->sgp41_warning)
         snprintf(right, sizeof(right), "!AIR");
+    else if (storage != NULL)
+        snprintf(right, sizeof(right), "%s", storage);
     else
         snprintf(right, sizeof(right), "Sync:%u", (unsigned)s->sync_pending);
-    /* SGP41 warning must stay visible even while !90% blinks. */
-    if (s->sgp41_warning && (s->alert_flags & STORAGE_ALERT_EEPROM_WARN) && !blink)
-        snprintf(right, sizeof(right), "!AIR");
     uint8_t rx = (uint8_t)(128 - 20 - strlen(right) * 6);
     oled_fb_draw_str(rx, 2, right, false);
     draw_wifi_icon(110, 2, s->net_mode == NET_MODE_ONLINE);
@@ -82,8 +83,11 @@ void oled_render_middle(const oled_ui_state_t *s)
                  (unsigned long)(s->rec_elapsed_s / 60U),
                  (unsigned long)(s->rec_elapsed_s % 60U));
         draw_big_time(38, 16, buf);
-    } else if (s->has_record && s->record.timestamp > 0U) {
-        time_t ts = (time_t)s->record.timestamp;
+    } else if (time(NULL) >= (time_t)1704067200) {
+        /* Live system clock (DS3231/NTP), not the last archive
+         * record's timestamp (stale up to log_interval, wrong
+         * after NTP sync). 1704067200 = 2024-01-01 plausibility. */
+        time_t ts = time(NULL);
         struct tm tm_now = {0};
         localtime_r(&ts, &tm_now);
         snprintf(buf, sizeof(buf), "%02d:%02d:%02d",
@@ -110,15 +114,29 @@ void oled_render_bottom(const oled_ui_state_t *s)
     char line[28];
     uint8_t page = (uint8_t)((s->frame / 40U) & 1U); /* 4 s at 10 FPS */
     if (page == 0) {
-        if (s->has_live && (s->live.sensor_status_mask & SENSOR_STATUS_SHT41_VALID))
-            snprintf(line, sizeof(line), "%.1fC | %.0f%% | %luLx",
-                     (double)s->live.current_temp, (double)s->live.current_humi,
-                     (unsigned long)s->live.current_lux);
-        else if (s->has_record && (s->record.status_flags & REC_FLAG_SHT41_VALID))
-            snprintf(line, sizeof(line), "%d.%dC | %u%% | %luLx",
-                     s->record.temperature / 10, abs(s->record.temperature) % 10,
-                     (unsigned)(s->record.humidity / 10),
-                     (unsigned long)s->record.lux);
+        if (s->has_live && (s->live.sensor_status_mask & SENSOR_STATUS_SHT41_VALID)) {
+            if (s->live.sensor_status_mask & SENSOR_STATUS_GY30_VALID)
+                snprintf(line, sizeof(line), "%.1fC | %.0f%% | %luLx",
+                         (double)s->live.current_temp,
+                         (double)s->live.current_humi,
+                         (unsigned long)s->live.current_lux);
+            else /* lux invalid: never show stale value as current */
+                snprintf(line, sizeof(line), "%.1fC | %.0f%% | ----Lx",
+                         (double)s->live.current_temp,
+                         (double)s->live.current_humi);
+        } else if (s->has_record && (s->record.status_flags & REC_FLAG_SHT41_VALID)) {
+            if (s->record.status_flags & REC_FLAG_GY30_VALID)
+                snprintf(line, sizeof(line), "%d.%dC | %u%% | %luLx",
+                         s->record.temperature / 10,
+                         abs(s->record.temperature) % 10,
+                         (unsigned)(s->record.humidity / 10),
+                         (unsigned long)s->record.lux);
+            else
+                snprintf(line, sizeof(line), "%d.%dC | %u%% | ----Lx",
+                         s->record.temperature / 10,
+                         abs(s->record.temperature) % 10,
+                         (unsigned)(s->record.humidity / 10));
+        }
         else
             snprintf(line, sizeof(line), "--.-C | --%% | ----Lx");
         oled_fb_draw_str(0, 50, line, false);

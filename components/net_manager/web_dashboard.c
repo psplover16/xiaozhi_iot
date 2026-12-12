@@ -42,7 +42,7 @@ static esp_err_t http_get_api_status_handler(httpd_req_t *req)
     d.sync_pending = snap.sync_pending;
     strncpy(d.device_id, cloud_device_id(), sizeof(d.device_id) - 1U);
     if (net_mgr_is_sta_connected()) {
-        strncpy(d.ip, net_mode_state()->last_ip, sizeof(d.ip) - 1U);
+        net_mode_last_ip_copy(d.ip, sizeof(d.ip));
         wifi_ap_record_t ap;
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
             d.rssi_valid = true;
@@ -92,7 +92,9 @@ static const char DASHBOARD_HTML[] =
 
 static esp_err_t http_get_dashboard_handler(httpd_req_t *req)
 {
-    net_ap_note_user_activity(); /* page load = actual operation */
+    /* Page load counts as AP activity only from the AP itself;
+     * LAN dashboard viewing must not keep the hotspot alive. */
+    if (web_api_is_config_origin(req)) net_ap_note_user_activity();
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, DASHBOARD_HTML, HTTPD_RESP_USE_STRLEN);

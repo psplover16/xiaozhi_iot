@@ -35,6 +35,7 @@ typedef struct {
     bool legacy_pending;
     bool unrecognized;
     bool warn_active; /* 已達門檻且已警告/嘗試轉存，跌回門檻下才重置 */
+    bool flush_in_progress; /* flush cb 解鎖派發期間防重入轉存 */
     bool has_max;
     uint32_t max_epoch;
     uint16_t max_seq;
@@ -51,6 +52,16 @@ esp_err_t eeprom_io_read_bytes(uint16_t addr, uint8_t *data, size_t len);
 /* eeprom_search.c：開機掃描（write head/未同步/max seq/舊佈局判定） */
 bool eeprom_lock(void);
 void eeprom_unlock(void);
+/* 警告通知：持鎖時只捕捉快照，解鎖後才派發 cb（cb 可回呼查詢 API，
+ * 不再持鎖重入死鎖）。flush cb 同理在 eeprom_try_flush_locked 內
+ * 解鎖派發；該函式進出皆持鎖，僅 cb 執行期間不持鎖。 */
+typedef struct {
+    eeprom_warn_cb cb;
+    uint16_t unsynced;
+    bool full, legacy, pending;
+} eeprom_warn_note_t;
+void eeprom_warn_capture_locked(eeprom_warn_note_t *note, bool full);
+void eeprom_warn_dispatch(const eeprom_warn_note_t *note);
 esp_err_t eeprom_try_flush_locked(void);
 esp_err_t eeprom_scan_locked(void);
 bool eeprom_slot_writable(uint16_t idx);

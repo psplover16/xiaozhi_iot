@@ -10,6 +10,15 @@ extern "C" {
 /* net_manager.c 內部共享狀態與 Hook 轉發介面 */
 void      net_mgr_get_config_copy(sys_config_t *out_cfg);
 esp_err_t net_mgr_save_config(const sys_config_t *new_cfg);
+/* Config RMW transaction: copy -> mutator -> sanitize -> NVS -> RAM
+ * all under the config mutex, so concurrent web save / switch /
+ * volume updates cannot lose each other's fields or leave RAM != NVS.
+ * Mutator runs under the lock: it must not call get_config_copy /
+ * save_config / update_config. out_saved (nullable) gets the saved
+ * sanitized config for on_config_saved apply. */
+typedef esp_err_t (*net_cfg_mutator_t)(sys_config_t *candidate, void *ctx);
+esp_err_t net_mgr_update_config(net_cfg_mutator_t mutator, void *ctx,
+                                sys_config_t *out_saved);
 void      net_config_store_init(void);
 esp_err_t net_mgr_update_switches(bool wifi_enabled, bool cloud_enabled);
 void      net_switch_init_from_config(void);
@@ -38,19 +47,30 @@ void      sync_pipeline_poll(bool cloud_active,
 esp_err_t net_mgr_http_upload_batch(const sensor_record_t *batch, size_t count,
                                     size_t *out_accepted);
 
-/* Shared Wi-Fi transition state (net_wifi_apply.c owns the instance) */
+/* Shared Wi-Fi transition state (net_wifi_apply.c owns the instance).
+ * Written from the Wi-Fi event task, net task, httpd and button
+ * contexts: every scalar is atomic; last_ip is spinlock-guarded and
+ * only touched through the copy helpers below (no torn reads). */
 typedef struct {
     atomic_int    wifi_state;
     atomic_bool   wifi_dirty;
-    bool          mdns_started;
-    bool          wifi_started;
-    bool          sta_reconfig;
-    ap_sta_link_t sta_link;
-    uint8_t       sta_retry_cnt;
-    int           suppress_disconnect;
-    char          last_ip[20];
+    atomic_bool   mdns_started;
+    atomic_bool   wifi_started;
+    atomic_bool   sta_reconfig;
+    atomic_int    sta_link; /* ap_sta_link_t */
+    atomic_int    sta_retry_cnt;
+    atomic_int    suppress_disconnect;
+    char          last_ip[20]; /* spinlock-guarded, helpers only */
 } net_mode_state_t;
 net_mode_state_t *net_mode_state(void);
+void net_mode_last_ip_set(const char *ip);
+void net_mode_last_ip_clear(void);
+void net_mode_last_ip_copy(char *out, size_t out_len);
+/* Transition failure retry (backoff, wifi_retry_core.h): schedule a
+ * re-apply; poll fires it when due; success/explicit request resets. */
+void net_wifi_retry_schedule(const char *what, esp_err_t err);
+void net_wifi_retry_poll(void);
+void net_wifi_retry_reset(void);
 void net_mode_ctrl_apply_transition(void);
 void net_mode_ctrl_ensure_web_mdns(void);
 void net_mode_ctrl_notify_sta_mode(const sys_config_t *cfg);
@@ -74,6 +94,8 @@ void       net_ap_set_running(bool running);
 void       net_ap_clear(void);
 esp_err_t  net_ap_enter(bool first_setup);
 bool       net_ap_is_first_setup(void);
+esp_err_t  net_ap_enter_fallback(void);
+void       net_ap_on_sta_connected(void);
 void       net_ap_note_user_activity(void);
 void       net_ap_exit_after_save(void);
 void       net_ap_poll(void);

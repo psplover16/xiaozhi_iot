@@ -39,30 +39,46 @@ static void unlock_cfg(void)
     }
 }
 
-esp_err_t net_mgr_save_config(const sys_config_t *new_cfg)
+/* Caller holds s_cfg_mutex (or boot, mutex not yet created):
+ * sanitize -> NVS commit -> RAM assign as one atomic step. */
+static esp_err_t save_config_locked(const sys_config_t *new_cfg,
+                                    sys_config_t *out_saved)
 {
-    if (new_cfg == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
     sys_config_t tmp = *new_cfg;
     sys_config_sanitize(&tmp); /* forces SGP41=1s, clamps, recomputes CRC */
-
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(NVS_NAMESPACE_CFG, NVS_READWRITE, &nvs);
-    if (err != ESP_OK) {
-        return err;
-    }
+    if (err != ESP_OK) return err;
     err = nvs_set_blob(nvs, NVS_KEY_SYS_CFG, &tmp, sizeof(tmp));
-    if (err == ESP_OK) {
-        err = nvs_commit(nvs);
-    }
+    if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
     if (err == ESP_OK) {
-        lock_cfg();
         s_cfg = tmp;
         s_loaded = true;
-        unlock_cfg();
+        if (out_saved != NULL) *out_saved = tmp;
     }
+    return err;
+}
+
+esp_err_t net_mgr_save_config(const sys_config_t *new_cfg)
+{
+    if (new_cfg == NULL) return ESP_ERR_INVALID_ARG;
+    lock_cfg();
+    esp_err_t err = save_config_locked(new_cfg, NULL);
+    unlock_cfg();
+    return err;
+}
+
+esp_err_t net_mgr_update_config(net_cfg_mutator_t mutator, void *ctx,
+                                sys_config_t *out_saved)
+{
+    if (mutator == NULL) return ESP_ERR_INVALID_ARG;
+    lock_cfg();
+    if (!s_loaded) sys_config_load_defaults(&s_cfg);
+    sys_config_t candidate = s_cfg;
+    esp_err_t err = mutator(&candidate, ctx);
+    if (err == ESP_OK) err = save_config_locked(&candidate, out_saved);
+    unlock_cfg();
     return err;
 }
 
@@ -81,27 +97,35 @@ void net_manager_get_config_copy(sys_config_t *out_cfg)
 
 esp_err_t net_mgr_update_switches(bool wifi_enabled, bool cloud_enabled)
 {
-    sys_config_t cfg;
-    net_manager_get_config_copy(&cfg);
-    if ((cfg.wifi_enabled != 0U) == wifi_enabled &&
-        (cfg.cloud_enabled != 0U) == cloud_enabled) {
+    lock_cfg();
+    if (!s_loaded) sys_config_load_defaults(&s_cfg);
+    if ((s_cfg.wifi_enabled != 0U) == wifi_enabled &&
+        (s_cfg.cloud_enabled != 0U) == cloud_enabled) {
+        unlock_cfg();
         return ESP_OK;
     }
-    cfg.wifi_enabled = wifi_enabled ? 1U : 0U;
-    cfg.cloud_enabled = cloud_enabled ? 1U : 0U;
-    return net_mgr_save_config(&cfg);
+    sys_config_t candidate = s_cfg;
+    candidate.wifi_enabled = wifi_enabled ? 1U : 0U;
+    candidate.cloud_enabled = cloud_enabled ? 1U : 0U;
+    esp_err_t err = save_config_locked(&candidate, NULL);
+    unlock_cfg();
+    return err;
 }
 
 esp_err_t net_manager_set_system_volume(uint8_t percent)
 {
-    sys_config_t cfg;
-    net_manager_get_config_copy(&cfg);
     uint8_t v = (percent > 100U) ? 100U : percent;
-    if (cfg.system_volume == v) {
+    lock_cfg();
+    if (!s_loaded) sys_config_load_defaults(&s_cfg);
+    if (s_cfg.system_volume == v) {
+        unlock_cfg();
         return ESP_OK;
     }
-    cfg.system_volume = v;
-    return net_mgr_save_config(&cfg);
+    sys_config_t candidate = s_cfg;
+    candidate.system_volume = v;
+    esp_err_t err = save_config_locked(&candidate, NULL);
+    unlock_cfg();
+    return err;
 }
 
 uint8_t net_manager_get_system_volume(void)
@@ -116,6 +140,7 @@ void net_config_store_init(void)
     if (s_cfg_mutex == NULL) {
         s_cfg_mutex = xSemaphoreCreateMutex();
     }
+    lock_cfg(); /* whole load/migrate/save under the config mutex */
     sys_config_load_defaults(&s_cfg);
     bool need_save = false;
     bool have_cfg = false;
@@ -124,6 +149,7 @@ void net_config_store_init(void)
     if (nvs_open(NVS_NAMESPACE_CFG, NVS_READWRITE, &nvs) != ESP_OK) {
         ESP_LOGW(TAG, "NVS open failed, using factory defaults (not persisted)");
         s_loaded = true;
+        unlock_cfg();
         return;
     }
 
@@ -187,8 +213,9 @@ void net_config_store_init(void)
     sys_config_sanitize(&s_cfg);
     s_loaded = true;
     if (need_save) {
-        (void)net_mgr_save_config(&s_cfg);
+        (void)save_config_locked(&s_cfg, NULL);
     }
+    unlock_cfg();
 }
 
 void net_mgr_get_config_copy(sys_config_t *out_cfg)
@@ -204,6 +231,7 @@ void net_mgr_get_config_copy(sys_config_t *out_cfg)
  * which boot already rebuilds as defaults. Does not return. */
 esp_err_t net_mgr_factory_reset(void)
 {
+    lock_cfg(); /* erase + RAM defaults atomic vs concurrent saves */
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(NVS_NAMESPACE_CFG, NVS_READWRITE, &nvs);
     if (err == ESP_OK) {
@@ -215,9 +243,9 @@ esp_err_t net_mgr_factory_reset(void)
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Factory reset NVS erase failed: %s", esp_err_to_name(err));
+        unlock_cfg();
         return err; /* do not restart into a half-known state */
     }
-    lock_cfg();
     sys_config_load_defaults(&s_cfg);
     s_loaded = true;
     unlock_cfg();

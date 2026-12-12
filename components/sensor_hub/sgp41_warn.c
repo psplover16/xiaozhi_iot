@@ -53,18 +53,30 @@ sgp41_warn_result_t sgp41_warn_step(sgp41_warn_t *w, uint16_t voc,
     r.warning = w->warning;
     if (w->warning && w->cfg.sound_en) {
         uint32_t cooldown_ms = (uint32_t)w->cfg.cooldown_min * 60000U;
-        /* cooldown 0: only the trigger edge beeps, never per-sample */
-        bool cooldown_done = !w->has_beeped ||
-            (cooldown_ms > 0 &&
-             (uint32_t)(now_ms - w->last_beep_ms) >= cooldown_ms);
-        if ((w->beep_pending || cooldown_done) && cooldown_done && !audio_busy) {
+        uint32_t elapsed = (uint32_t)(now_ms - w->last_beep_ms);
+        /* Edge beep (pending): first trigger, cooldown=0 re-trigger,
+         * or cooldown elapsed. Repeat beep while still over: only
+         * after a nonzero cooldown. cooldown=0 therefore beeps on
+         * every re-trigger edge but never per-sample (audit fix). */
+        bool edge_due = w->beep_pending &&
+            (!w->has_beeped || cooldown_ms == 0U || elapsed >= cooldown_ms);
+        bool repeat_due = w->has_beeped && cooldown_ms > 0U &&
+                          elapsed >= cooldown_ms;
+        if ((edge_due || repeat_due) && !audio_busy) {
+            /* Do NOT commit here: caller reports actual beep success
+             * via sgp41_warn_beep_done; failure retries next sample. */
             r.beep_due = true;
-            w->beep_pending = false;
-            w->has_beeped = true;
-            w->last_beep_ms = now_ms;
-        } else if (cooldown_done) {
+        } else if (repeat_due) {
             w->beep_pending = true; /* deferred while busy */
         }
     }
     return r;
+}
+
+void sgp41_warn_beep_done(sgp41_warn_t *w, uint32_t now_ms)
+{
+    if (!w) return;
+    w->beep_pending = false;
+    w->has_beeped = true;
+    w->last_beep_ms = now_ms;
 }

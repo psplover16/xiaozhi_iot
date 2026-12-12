@@ -107,6 +107,10 @@ TEST_CASE("G-08 SGP41 warning hysteresis/cooldown/defer", "[oled][phase4]")
     TEST_ASSERT_FALSE(r.warning); /* warmup: no false alarm */
     r = sgp41_warn_step(&w, 250, 10, true, false, 1000);
     TEST_ASSERT_TRUE(r.warning && r.beep_due);
+    /* uncommitted (beep failed): due repeats next sample */
+    r = sgp41_warn_step(&w, 250, 10, true, false, 1500);
+    TEST_ASSERT_TRUE(r.beep_due);
+    sgp41_warn_beep_done(&w, 1500); /* played: cooldown starts */
     r = sgp41_warn_step(&w, 240, 10, true, false, 2000);
     TEST_ASSERT_TRUE(r.warning && !r.beep_due); /* band + cooldown */
     r = sgp41_warn_step(&w, 225, 90, true, false, 3000);
@@ -117,4 +121,17 @@ TEST_CASE("G-08 SGP41 warning hysteresis/cooldown/defer", "[oled][phase4]")
     TEST_ASSERT_TRUE(r.warning && !r.beep_due); /* busy defer */
     r = sgp41_warn_step(&w2, 400, 0, true, false, 1000);
     TEST_ASSERT_TRUE(r.beep_due);
+    /* cooldown=0: re-trigger edge beeps again, never per-sample */
+    sgp41_warn_t w3;
+    sgp41_warn_cfg_t cfg0 = {250, 100, true, 0};
+    sgp41_warn_init(&w3, &cfg0);
+    r = sgp41_warn_step(&w3, 300, 0, true, false, 0);
+    TEST_ASSERT_TRUE(r.beep_due);
+    sgp41_warn_beep_done(&w3, 0);
+    r = sgp41_warn_step(&w3, 300, 0, true, false, 1000);
+    TEST_ASSERT_FALSE(r.beep_due); /* still over, no per-sample beep */
+    r = sgp41_warn_step(&w3, 100, 0, true, false, 2000);
+    TEST_ASSERT_FALSE(r.warning);
+    r = sgp41_warn_step(&w3, 300, 0, true, false, 3000);
+    TEST_ASSERT_TRUE(r.warning && r.beep_due); /* re-trigger beeps */
 }

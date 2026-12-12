@@ -20,11 +20,15 @@ static const char *TAG = "voice_cloud";
 #define VOICE_TTS_MAX_BYTES     (256U * 1024U)
 #define VOICE_UPLOAD_CHUNK_SIZE 2048U
 #define VOICE_READ_CHUNK_SIZE   2048U
+/* pcm_data is a queue-owned PSRAM copy made at submit time: the
+ * caller's recording buffer is reused by the next utterance and
+ * must never be read asynchronously (audit fix). Task frees it. */
 typedef struct {
-    const int16_t *pcm_data;
-    size_t         pcm_bytes;
-    uint32_t       sample_rate_hz;
+    int16_t *pcm_data;
+    size_t   pcm_bytes;
+    uint32_t sample_rate_hz;
 } speech_upload_req_t;
+#define SPEECH_PCM_MAX_BYTES (1024U * 1024U)
 
 static QueueHandle_t       s_speech_queue = NULL;
 static TaskHandle_t        s_voice_task   = NULL;
@@ -222,32 +226,23 @@ static void task_voice_cloud(void *arg)
 {
     (void)arg;
     speech_upload_req_t req;
-
     while (1) {
-        if (xQueueReceive(s_speech_queue, &req, portMAX_DELAY) != pdTRUE) {
+        if (xQueueReceive(s_speech_queue, &req, portMAX_DELAY) != pdTRUE)
             continue;
-        }
-
         if (atomic_load(&s_abort_flag)) {
             atomic_store(&s_abort_flag, false);
-            continue;
-        }
-
-        if (!net_mode_ctrl_is_cloud_active()) {
+        } else if (!net_mode_ctrl_is_cloud_active()) {
             ESP_LOGI(TAG, "目前為離線或雲端關閉狀態，觸發本機離線提示音播報");
             net_mgr_notify_play_file(VOICE_OFFLINE_HINT_DEFAULT);
-            continue;
+        } else {
+            esp_err_t err = stream_speech_and_receive_tts(&req);
+            if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+                ESP_LOGW(TAG, "雲端語音對話失敗 (%s)，降級播放離線提示音",
+                         esp_err_to_name(err));
+                net_mgr_notify_play_file(VOICE_OFFLINE_HINT_DEFAULT);
+            }
         }
-
-        esp_err_t err = stream_speech_and_receive_tts(&req);
-        if (err == ESP_ERR_INVALID_STATE) {
-            continue;
-        }
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "雲端語音對話失敗 (%s)，降級播放離線提示音",
-                     esp_err_to_name(err));
-            net_mgr_notify_play_file(VOICE_OFFLINE_HINT_DEFAULT);
-        }
+        heap_caps_free(req.pcm_data); /* queue-owned copy */
     }
 }
 
@@ -273,26 +268,25 @@ esp_err_t voice_cloud_init(void)
 esp_err_t net_manager_submit_speech(const int16_t *pcm_data, size_t pcm_bytes,
                                     uint32_t sample_rate_hz)
 {
-    if (pcm_data == NULL || pcm_bytes == 0U || sample_rate_hz == 0U) {
+    if (pcm_data == NULL || pcm_bytes == 0U || sample_rate_hz == 0U ||
+        pcm_bytes > SPEECH_PCM_MAX_BYTES) {
         return ESP_ERR_INVALID_ARG;
     }
-
     if (s_speech_queue == NULL) {
-        s_speech_queue = xQueueCreate(SPEECH_QUEUE_LEN, sizeof(speech_upload_req_t));
-        if (s_speech_queue == NULL) {
-            return ESP_ERR_NO_MEM;
-        }
+        s_speech_queue = xQueueCreate(SPEECH_QUEUE_LEN,
+                                      sizeof(speech_upload_req_t));
+        if (s_speech_queue == NULL) return ESP_ERR_NO_MEM;
     }
-
+    int16_t *copy = heap_caps_malloc(pcm_bytes,
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (copy == NULL) copy = heap_caps_malloc(pcm_bytes, MALLOC_CAP_8BIT);
+    if (copy == NULL) return ESP_ERR_NO_MEM;
+    memcpy(copy, pcm_data, pcm_bytes); /* snapshot before next utterance */
     atomic_store(&s_abort_flag, false);
-
-    speech_upload_req_t req = {
-        .pcm_data       = pcm_data,
-        .pcm_bytes      = pcm_bytes,
-        .sample_rate_hz = sample_rate_hz,
-    };
-
+    speech_upload_req_t req = {.pcm_data = copy, .pcm_bytes = pcm_bytes,
+                               .sample_rate_hz = sample_rate_hz};
     if (xQueueSend(s_speech_queue, &req, 0) != pdTRUE) {
+        heap_caps_free(copy);
         ESP_LOGW(TAG, "語音上傳佇列已滿，丟棄本次語音請求");
         return ESP_ERR_NO_MEM;
     }

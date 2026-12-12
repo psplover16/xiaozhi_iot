@@ -79,7 +79,8 @@ void app_storage_on_sensor_record(const sensor_record_t *rec)
         if (sensor_hub_get_live_cache(&live) == ESP_OK)
             oled_ui_update_live(&live);
     }
-    oled_ui_adjust_contrast_by_lux(rec->lux);
+    if (rec->status_flags & REC_FLAG_GY30_VALID)
+        oled_ui_adjust_contrast_by_lux(rec->lux); /* valid lux only */
 
     (void)net_manager_submit_record(rec);
 }

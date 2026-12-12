@@ -103,6 +103,14 @@ TEST_CASE("G-06A segment: epoch wrap split + CRC stop", "[net_manager]")
     TEST_ASSERT_EQUAL_UINT(1U, (unsigned)cloud_segment_len(recs, 4));
     recs[0].lux ^= 1U;
     TEST_ASSERT_EQUAL_UINT(0U, (unsigned)cloud_segment_len(recs, 4));
+    /* seq gap / duplicate truncates instead of 422-poisoning */
+    sensor_record_t gap[4] = {make_rec(0, 10), make_rec(0, 11),
+                              make_rec(0, 13), make_rec(0, 14)};
+    TEST_ASSERT_EQUAL_UINT(2U, (unsigned)cloud_segment_len(gap, 4));
+    TEST_ASSERT_EQUAL_UINT(2U, (unsigned)cloud_segment_len(gap + 2, 2));
+    sensor_record_t dup[3] = {make_rec(0, 10), make_rec(0, 10),
+                              make_rec(0, 11)};
+    TEST_ASSERT_EQUAL_UINT(1U, (unsigned)cloud_segment_len(dup, 3));
 }
 
 TEST_CASE("G-06A ACK full/partial/unconfirmed/auth", "[net_manager]")

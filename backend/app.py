@@ -11,7 +11,9 @@ UnACKed data stays on the device: every error here is non-2xx or
 a partial ACK covering only the stored prefix."""
 import hashlib
 import hmac
+import json
 import os
+import re
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -20,12 +22,27 @@ from store import RecordStore
 from validation import DEVICE_ID_RE, BatchError, validate_batch
 
 SCHEMA_VERSION = 1
+# Device batch JSON is <=10 KiB (CLOUD_BATCH_JSON_MAX); 64 KiB cap
+# leaves headroom while bounding memory. Voice PCM cap 2 MiB.
+MAX_BATCH_BODY_BYTES = 64 * 1024
+MAX_VOICE_BODY_BYTES = 2 * 1024 * 1024
+_TOKEN_HASH_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _validate_token_hash(value, source):
+    """A malformed pre-hashed token would 401 every request forever;
+    fail loudly at startup instead."""
+    if not _TOKEN_HASH_RE.match(value or ""):
+        raise ValueError(
+            f"{source} must be a 64-char hex SHA-256 hash")
+    return value.lower()
 
 
 def _token_hash_from_env():
     prehashed = os.environ.get("XIAOZHI_CLOUD_TOKEN_SHA256", "").strip()
     if prehashed:
-        return prehashed.lower()
+        return _validate_token_hash(prehashed,
+                                    "XIAOZHI_CLOUD_TOKEN_SHA256")
     token = os.environ.get("XIAOZHI_CLOUD_TOKEN", "")
     if token:
         return hashlib.sha256(token.encode()).hexdigest()
@@ -37,9 +54,25 @@ def _error(status, code, detail):
                         content={"error": code, "detail": detail})
 
 
+async def _read_body_capped(request, limit):
+    """Read the request body, returning None if it exceeds limit
+    (declared Content-Length or actual streamed bytes)."""
+    length = request.headers.get("content-length", "")
+    if length.isdigit() and int(length) > limit:
+        return None
+    chunks = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def create_app(db_path=None, token=None, token_sha256=None):
     if token_sha256:
-        expected_hash = token_sha256.lower()
+        expected_hash = _validate_token_hash(token_sha256, "token_sha256")
     elif token:
         expected_hash = hashlib.sha256(token.encode()).hexdigest()
     else:
@@ -85,8 +118,12 @@ def create_app(db_path=None, token=None, token_sha256=None):
                 "content-type", ""):
             return _error(415, "unsupported_media_type",
                           "Content-Type must be application/json")
+        raw = await _read_body_capped(request, MAX_BATCH_BODY_BYTES)
+        if raw is None:
+            return _error(413, "body_too_large",
+                          f"body exceeds {MAX_BATCH_BODY_BYTES} bytes")
         try:
-            body = await request.json()
+            body = json.loads(raw)
         except ValueError:
             return _error(400, "invalid_json", "body is not valid JSON")
         try:
@@ -94,7 +131,14 @@ def create_app(db_path=None, token=None, token_sha256=None):
                 body, request.headers.get("x-device-id", ""))
         except BatchError as exc:
             return _error(422, "invalid_batch", str(exc))
-        accepted = store.insert_batch(device_id, epoch, records)
+        accepted, conflict_seq = store.insert_batch(device_id, epoch,
+                                                    records)
+        if conflict_seq is not None:
+            # Payload conflict for an existing (device, epoch, seq):
+            # 409 with no ACK fields; device retains and backs off.
+            return _error(409, "payload_conflict",
+                          f"seq_id {conflict_seq} already stored with "
+                          "different payload; batch not accepted")
         if accepted == 0:
             # Nothing stored: no ACK at all, device retains the batch.
             return _error(500, "storage_failed",
@@ -110,6 +154,10 @@ def create_app(db_path=None, token=None, token_sha256=None):
         denied = authorize(request)
         if denied is not None:
             return denied
+        length = request.headers.get("content-length", "")
+        if length.isdigit() and int(length) > MAX_VOICE_BODY_BYTES:
+            return _error(413, "body_too_large",
+                          f"body exceeds {MAX_VOICE_BODY_BYTES} bytes")
         return _error(501, "not_implemented",
                       "voice chat is not implemented in the backend MVP")
 

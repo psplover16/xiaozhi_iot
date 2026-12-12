@@ -74,8 +74,22 @@ typedef enum {
 } audio_tts_finish_t;
 typedef void (*audio_tts_finished_cb_t)(audio_tts_finish_t result);
 void      audio_engine_register_tts_finished_cb(audio_tts_finished_cb_t cb);
+/* Generation-tagged variant: the caller-chosen gen is echoed in the
+ * finished event so stale replaced/aborted events cannot clear the
+ * state of the clip that replaced them (audio_busy_core.h). When a
+ * gen cb is registered it takes precedence over the plain cb. */
+typedef void (*audio_tts_finished_gen_cb_t)(audio_tts_finish_t result,
+                                            uint32_t gen);
+void      audio_engine_register_tts_finished_gen_cb(
+              audio_tts_finished_gen_cb_t cb);
 esp_err_t audio_engine_play_tts_mem(const uint8_t *data, size_t len,
                                     const char *content_type);
+esp_err_t audio_engine_play_tts_mem_tagged(const uint8_t *data, size_t len,
+                                           const char *content_type,
+                                           uint32_t gen);
+/* True while TX is decoding/playing or a clip is queued (music
+ * end-of-track reconciliation for the busy state machine). */
+bool      audio_engine_is_playing(void);
 /* T-03-03：喚醒詞/短按打斷播音，<50ms 內停 DMA 並清 FIFO（不阻塞等待） */
 void      audio_engine_trigger_barge_in(void);
 bool      audio_engine_is_barge_in(void);

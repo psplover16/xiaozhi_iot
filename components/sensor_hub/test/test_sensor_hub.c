@@ -94,6 +94,15 @@ TEST_CASE("G-02 seq wrap increments epoch and scan skips CRC failures", "[sensor
     TEST_ASSERT_EQUAL_UINT16(0U, seq);
     synced_watermark_t lost = {.valid = false};
     TEST_ASSERT_FALSE(seq_record_is_synced(&recs[0], &lost));
+    /* observe from epoch=0/next=0 must advance (seq-reuse regression) */
+    seq_state_t st2 = {0};
+    seq_state_init_from_scan(&st2, NULL, 0, NULL, NULL);
+    sensor_record_t r5 = {0};
+    r5.timestamp = 1700000000U; r5.seq_id = 5U;
+    sensor_record_set_epoch(&r5, 0U);
+    sensor_record_finalize_crc32(&r5);
+    seq_state_observe_record(&st2, &r5);
+    TEST_ASSERT_EQUAL_UINT16(6U, st2.next_seq);
 }
 
 TEST_CASE("T-01-05 live cache snapshot is readable", "[sensor_hub][t0105]")

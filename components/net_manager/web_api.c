@@ -130,6 +130,7 @@ static esp_err_t http_get_status_handler(httpd_req_t *req)
 
 static esp_err_t http_post_control_handler(httpd_req_t *req)
 {
+    if (!web_api_require_config_access(req)) return ESP_OK; /* 403 sent */
     net_ap_note_user_activity(); /* explicit user control operation */
     char body[API_POST_MAX_LEN + 1U];
     if (!web_api_recv_post_body(req, body, sizeof(body))) {

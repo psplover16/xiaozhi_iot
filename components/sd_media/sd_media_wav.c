@@ -185,20 +185,14 @@ esp_err_t sd_media_play_wav_file(const char *filepath)
     sd_media_unlock();
 
     if (err != ESP_OK) {
-        if (sd_media_lock()) {
-            fclose(fp);
-            sd_media_unlock();
-        }
+        sd_media_fclose(fp);
         return err;
     }
 
     i2s_chan_handle_t tx_chan = NULL;
     err = sd_media_acquire_i2s_tx(info.sample_rate, &tx_chan);
     if (err != ESP_OK) {
-        if (sd_media_lock()) {
-            fclose(fp);
-            sd_media_unlock();
-        }
+        sd_media_fclose(fp);
         return err;
     }
 
@@ -208,10 +202,7 @@ esp_err_t sd_media_play_wav_file(const char *filepath)
     }
     if (io_buf == NULL) {
         (void)i2s_channel_disable(tx_chan);
-        if (sd_media_lock()) {
-            fclose(fp);
-            sd_media_unlock();
-        }
+        sd_media_fclose(fp);
         return ESP_ERR_NO_MEM;
     }
 
@@ -258,10 +249,7 @@ esp_err_t sd_media_play_wav_file(const char *filepath)
     (void)i2s_channel_disable(tx_chan);
     free(io_buf);
 
-    if (sd_media_lock()) {
-        fclose(fp);
-        sd_media_unlock();
-    }
+    sd_media_fclose(fp);
 
     return err;
 }

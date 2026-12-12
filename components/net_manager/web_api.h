@@ -23,6 +23,13 @@ esp_err_t web_api_send_static(httpd_req_t *req,
                               const char *content_type,
                               const char *cache_ctrl);
 
+/* 設定存取守門：僅 AP 介面（Web 模式開啟中）可讀/改設定；
+ * 區網 STA 只能看 dashboard/status，寫入回 403（web_access_core.h）。
+ * 允許時回 true；拒絕時已送出 403，回 false，handler 直接 return。 */
+bool web_api_require_config_access(httpd_req_t *req);
+/* 同上判定但不送 403（dashboard 判斷是否記 AP 活動用） */
+bool web_api_is_config_origin(httpd_req_t *req);
+
 /* 共用 HTTP / JSON 輔助工具 */
 void web_api_json_escape(char *dst, size_t dst_len, const char *src);
 bool web_api_recv_post_body(httpd_req_t *req, char *out_body, size_t buf_len);

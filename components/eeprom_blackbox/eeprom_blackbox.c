@@ -25,18 +25,12 @@ bool eeprom_lock(void)
 }
 void eeprom_unlock(void) { xSemaphoreGive(s_eeprom_ctx.mutex); }
 
-static void notify_warn_locked(bool full)
-{
-    ESP_LOGW(TAG, "EEPROM unsynced=%u/%u full=%d legacy=%d",
-             s_eeprom_ctx.queue_count, (unsigned)EEPROM_MAX_RECORDS,
-             (int)full, (int)s_eeprom_ctx.legacy_pending);
-    if (s_eeprom_ctx.warn_cb != NULL)
-        s_eeprom_ctx.warn_cb(s_eeprom_ctx.queue_count, full,
-                             s_eeprom_ctx.legacy_pending);
-}
-
+/* 進出持鎖；flush cb 解鎖派發（cb 可回呼查詢 API、做 SD IO 不阻塞
+ * 其他 EEPROM 操作）。派發期間新進紀錄 seq 高於快照前綴，不會被
+ * 本次 flushed watermark 誤標；重入轉存由 flush_in_progress 擋下。 */
 esp_err_t eeprom_try_flush_locked(void)
 {
+    if (s_eeprom_ctx.flush_in_progress) return ESP_ERR_INVALID_STATE;
     if (s_eeprom_ctx.queue_count == 0U) {
         if (eeprom_legacy_migratable_locked())
             return eeprom_legacy_complete_locked();
@@ -54,16 +48,24 @@ esp_err_t eeprom_try_flush_locked(void)
             (uint16_t)(s_eeprom_ctx.queue[i] * EEPROM_RECORD_SIZE),
             (uint8_t *)&buf[i], sizeof(sensor_record_t));
     size_t flushed = 0U;
-    if (err == ESP_OK) err = s_eeprom_ctx.flush_cb(buf, count, &flushed);
+    if (err == ESP_OK) {
+        eeprom_overflow_flush_cb cb = s_eeprom_ctx.flush_cb;
+        s_eeprom_ctx.flush_in_progress = true;
+        eeprom_unlock();
+        err = cb(buf, count, &flushed);
+        eeprom_lock();
+        s_eeprom_ctx.flush_in_progress = false;
+    }
     if (flushed > count) flushed = count;
     if (err == ESP_OK && flushed < count) err = ESP_FAIL; /* 宣稱成功卻未全落盤 */
     if (flushed > 0U) {
         /* G-04: 部分成功也推進 watermark 至已落盤前綴，失敗組別保留
          * 未同步；重試只送剩餘，不重複 append 已成功組別。watermark
          * 持久化失敗則保留未同步，靠 SD 檔尾去重避免重複（G-05）。 */
-        uint16_t last = s_eeprom_ctx.queue[flushed - 1U];
+        /* 用快照本身定 watermark（派發期間 queue 可能已變動） */
         esp_err_t wm_err = eeprom_wm_mark_locked(
-            false, s_eeprom_ctx.slot_epoch[last], s_eeprom_ctx.slot_seq[last]);
+            false, sensor_record_get_epoch(&buf[flushed - 1U]),
+            buf[flushed - 1U].seq_id);
         if (wm_err != ESP_OK && err == ESP_OK) err = wm_err;
         if (flushed < count)
             ESP_LOGW(TAG, "partial flush: %u/%u records on SD, rest retained",
@@ -92,23 +94,35 @@ esp_err_t eeprom_bb_init(eeprom_io_write_fn custom_wr, eeprom_io_read_fn custom_
     if (err == ESP_OK && eeprom_legacy_migratable_locked())
         err = eeprom_legacy_complete_locked();
     s_eeprom_ctx.initialized = (err == ESP_OK);
+    eeprom_warn_note_t note = {0};
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "ready: unsynced=%" PRIu16 "/%u write_idx=%" PRIu16,
                  s_eeprom_ctx.queue_count, (unsigned)EEPROM_MAX_RECORDS,
                  s_eeprom_ctx.write_idx);
         if (s_eeprom_ctx.legacy_pending || s_eeprom_ctx.unrecognized ||
             s_eeprom_ctx.warn_active)
-            notify_warn_locked(false);
+            eeprom_warn_capture_locked(&note, false);
     }
     xSemaphoreGive(s_eeprom_ctx.mutex);
+    eeprom_warn_dispatch(&note); /* 解鎖後派發 */
     return err;
 }
 
+static void register_cb_locked(void **slot, void *cb)
+{
+    if (s_eeprom_ctx.mutex != NULL)
+        xSemaphoreTake(s_eeprom_ctx.mutex, portMAX_DELAY);
+    *slot = cb;
+    if (s_eeprom_ctx.mutex != NULL) xSemaphoreGive(s_eeprom_ctx.mutex);
+}
 void eeprom_bb_register_flush_cb(eeprom_overflow_flush_cb cb)
 {
-    s_eeprom_ctx.flush_cb = cb;
+    register_cb_locked((void **)&s_eeprom_ctx.flush_cb, (void *)cb);
 }
-void eeprom_bb_register_warn_cb(eeprom_warn_cb cb) { s_eeprom_ctx.warn_cb = cb; }
+void eeprom_bb_register_warn_cb(eeprom_warn_cb cb)
+{
+    register_cb_locked((void **)&s_eeprom_ctx.warn_cb, (void *)cb);
+}
 void eeprom_bb_set_warn_pct(uint8_t warn_pct)
 {
     /* T-02-02: 水位=未同步（不可回收）筆數；已處理 slot 不計。
@@ -121,14 +135,22 @@ void eeprom_bb_set_warn_pct(uint8_t warn_pct)
         return;
     }
     s_eeprom_ctx.warn_pct = warn_pct;
+    eeprom_warn_note_t note = {0};
+    bool need_flush = false;
     if (s_eeprom_ctx.queue_count >= eeprom_warn_threshold()) {
         if (!s_eeprom_ctx.warn_active) {
             s_eeprom_ctx.warn_active = true;
-            notify_warn_locked(false);
-            (void)eeprom_try_flush_locked();
+            eeprom_warn_capture_locked(&note, false);
+            need_flush = true;
         }
     } else {
         s_eeprom_ctx.warn_active = false;
+    }
+    if (need_flush) { /* 先解鎖派發警告，再回鎖轉存（順序同舊行為） */
+        eeprom_unlock();
+        eeprom_warn_dispatch(&note);
+        eeprom_lock();
+        (void)eeprom_try_flush_locked();
     }
     eeprom_unlock();
 }
@@ -162,8 +184,10 @@ esp_err_t eeprom_bb_push_record(const sensor_record_t *rec, uint8_t *out_alert_f
     if (idx < 0) {
         if (out_alert_flags != NULL)
             *out_alert_flags |= STORAGE_ALERT_EEPROM_WARN | STORAGE_ALERT_EEPROM_FULL;
-        notify_warn_locked(true);
+        eeprom_warn_note_t note = {0};
+        eeprom_warn_capture_locked(&note, true);
         eeprom_unlock();
+        eeprom_warn_dispatch(&note);
         return ESP_ERR_NO_MEM;
     }
     sensor_record_t copy = *rec;
@@ -205,16 +229,24 @@ esp_err_t eeprom_bb_push_record(const sensor_record_t *rec, uint8_t *out_alert_f
         s_eeprom_ctx.max_slot = (uint16_t)idx;
     }
     s_eeprom_ctx.write_idx = (uint16_t)((idx + 1) % EEPROM_MAX_RECORDS);
+    eeprom_warn_note_t note = {0};
+    bool need_flush = false;
     if (s_eeprom_ctx.queue_count >= eeprom_warn_threshold()) {
         if (out_alert_flags != NULL) *out_alert_flags |= STORAGE_ALERT_EEPROM_WARN;
         if (!s_eeprom_ctx.warn_active) { /* 跨門檻：警告並嘗試轉存 */
             s_eeprom_ctx.warn_active = true;
-            notify_warn_locked(false);
-            (void)eeprom_try_flush_locked();
+            eeprom_warn_capture_locked(&note, false);
+            need_flush = true;
         }
     }
     if (s_eeprom_ctx.legacy_pending && out_alert_flags != NULL)
         *out_alert_flags |= STORAGE_ALERT_EEPROM_LEGACY;
+    if (need_flush) { /* 解鎖派發警告後回鎖轉存，避免 cb 持鎖重入 */
+        eeprom_unlock();
+        eeprom_warn_dispatch(&note);
+        eeprom_lock();
+        (void)eeprom_try_flush_locked();
+    }
     eeprom_unlock();
     return ESP_OK;
 }

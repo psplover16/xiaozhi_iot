@@ -85,19 +85,13 @@ esp_err_t sd_media_play_mp3_file(const char *filepath)
         mp3 = (drmp3 *)malloc(sizeof(drmp3));
     }
     if (mp3 == NULL) {
-        if (sd_media_lock()) {
-            fclose(fp);
-            sd_media_unlock();
-        }
+        sd_media_fclose(fp);
         return ESP_ERR_NO_MEM;
     }
 
     if (!drmp3_init(mp3, mp3_sd_on_read, mp3_sd_on_seek, mp3_sd_on_tell, NULL, fp, NULL)) {
         free(mp3);
-        if (sd_media_lock()) {
-            fclose(fp);
-            sd_media_unlock();
-        }
+        sd_media_fclose(fp);
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -106,10 +100,7 @@ esp_err_t sd_media_play_mp3_file(const char *filepath)
     if (sample_rate == 0U || (channels != 1U && channels != 2U)) {
         drmp3_uninit(mp3);
         free(mp3);
-        if (sd_media_lock()) {
-            fclose(fp);
-            sd_media_unlock();
-        }
+        sd_media_fclose(fp);
         return ESP_ERR_NOT_SUPPORTED;
     }
 
@@ -118,10 +109,7 @@ esp_err_t sd_media_play_mp3_file(const char *filepath)
     if (err != ESP_OK) {
         drmp3_uninit(mp3);
         free(mp3);
-        if (sd_media_lock()) {
-            fclose(fp);
-            sd_media_unlock();
-        }
+        sd_media_fclose(fp);
         return err;
     }
 
@@ -133,10 +121,7 @@ esp_err_t sd_media_play_mp3_file(const char *filepath)
         (void)i2s_channel_disable(tx_chan);
         drmp3_uninit(mp3);
         free(mp3);
-        if (sd_media_lock()) {
-            fclose(fp);
-            sd_media_unlock();
-        }
+        sd_media_fclose(fp);
         return ESP_ERR_NO_MEM;
     }
 
@@ -173,10 +158,7 @@ esp_err_t sd_media_play_mp3_file(const char *filepath)
     drmp3_uninit(mp3);
     free(mp3);
 
-    if (sd_media_lock()) {
-        fclose(fp);
-        sd_media_unlock();
-    }
+    sd_media_fclose(fp);
 
     return err;
 }

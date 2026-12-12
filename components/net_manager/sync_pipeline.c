@@ -88,6 +88,13 @@ static esp_err_t drain_source(const sync_source_t *src, const char *name,
                               sync_upload_batch_fn upload_fn,
                               sensor_record_t *batch, size_t *out_uploaded)
 {
+    /* No-progress guard: if peek keeps returning the identical head
+     * after ACK-advance (source ack not actually advancing), stop
+     * instead of looping forever re-uploading the same records. */
+    uint32_t prev_epoch = 0;
+    uint16_t prev_seq = 0;
+    size_t prev_count = 0;
+    unsigned repeats = 0;
     while (1) {
         size_t count = 0;
         esp_err_t err = src->peek_oldest_batch(batch, SYNC_BATCH_MAX_RECORDS,
@@ -98,6 +105,21 @@ static esp_err_t drain_source(const sync_source_t *src, const char *name,
         }
         if (count == 0U) return ESP_OK; /* source fully drained */
         if (count > SYNC_BATCH_MAX_RECORDS) count = SYNC_BATCH_MAX_RECORDS;
+        if (count == prev_count && prev_count > 0U &&
+            batch[0].seq_id == prev_seq &&
+            sensor_record_get_epoch(&batch[0]) == prev_epoch) {
+            if (++repeats >= 3U) {
+                ESP_LOGE(TAG, "[%s] drain made no progress (head seq %u "
+                         "repeated), retaining and stopping",
+                         name, (unsigned)prev_seq);
+                return ESP_ERR_INVALID_STATE;
+            }
+        } else {
+            repeats = 0;
+        }
+        prev_epoch = sensor_record_get_epoch(&batch[0]);
+        prev_seq = batch[0].seq_id;
+        prev_count = count;
         if (!batch_chronological(batch, count)) {
             ESP_LOGW(TAG, "[%s] batch timestamps not monotonic", name);
         }

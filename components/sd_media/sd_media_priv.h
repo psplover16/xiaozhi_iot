@@ -3,6 +3,7 @@
  * SD 鎖為 board_get_sd_mutex() 非遞迴 mutex：持鎖期間禁止呼叫會再取鎖的
  * sd_media_* 公開 API（append/purge/get_free_mb 等），避免逾時/死結。 */
 #include <stdbool.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
@@ -26,6 +27,17 @@ extern sd_media_ctx_t g_sd_ctx;
 
 bool      sd_media_lock(void);
 void      sd_media_unlock(void);
+/* Close fp under the SD lock when possible, but ALWAYS fclose:
+ * skipping fclose on lock timeout leaked the FILE (audit fix, 10
+ * sites in wav/mp3 players). Closing unlocked is the lesser evil
+ * vs a guaranteed leak; playback already stopped at this point. */
+static inline void sd_media_fclose(FILE *fp)
+{
+    if (fp == NULL) return;
+    bool locked = sd_media_lock();
+    fclose(fp);
+    if (locked) sd_media_unlock();
+}
 /* 呼叫端須已持 SD 鎖。查詢失敗回錯誤碼（與 free=0 卡滿嚴格區分，
  * 避免 purge/append 因暫時性查詢失敗誤判卡滿而刪檔或拒寫）。 */
 esp_err_t sd_media_free_bytes_locked(uint64_t *out_free_bytes);

@@ -12,6 +12,7 @@
 #include "sensor_hub.h"
 #include "sensor_hub_core.h"
 #include "sensor_snapshot.h"
+#include "seq_reserve.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -99,7 +100,8 @@ static void eval_sgp41_warning(void)
     bool busy = s_busy_cb ? s_busy_cb() : false;
     uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
     sgp41_warn_result_t r = sgp41_warn_step(&s_warn, voc, nox, valid, busy, now_ms);
-    s_warn_cb(r.warning, r.beep_due);
+    bool beeped = s_warn_cb(r.warning, r.beep_due);
+    if (r.beep_due && beeped) sgp41_warn_beep_done(&s_warn, now_ms);
 }
 /* seq state is shared with snapshot allocation: serialize on
  * cache_mutex once it exists (boot scan runs after hub init). */
@@ -129,6 +131,18 @@ void sensor_hub_seq_init_from_scan(const sensor_record_t *recs, size_t count,
     ESP_LOGI(TAG, "seq continuation: epoch=%lu next=%u scanned=%u skipped_crc=%u",
              (unsigned long)epoch, next,
              (unsigned)count, (unsigned)skipped);
+}
+
+/* 開機掃描後主動預留下一區塊（ensure 亦會在首次配發時 lazy 執行）。 */
+void sensor_hub_seq_reserve_boot(void)
+{
+    bool locked = seq_lock();
+    bool ok = seq_reserve_ensure(&s_core.snap.seq);
+    uint32_t epoch = s_core.snap.seq.seq_epoch;
+    uint16_t next = s_core.snap.seq.next_seq;
+    if (locked) cache_unlock();
+    ESP_LOGI(TAG, "seq reserve boot ok=%d epoch=%lu next=%u",
+             (int)ok, (unsigned long)epoch, (unsigned)next);
 }
 
 static void sample_sht41(uint32_t now)
@@ -174,6 +188,10 @@ esp_err_t sensor_hub_build_record_snapshot(sensor_record_t *out)
         if (env_ds3231_sync_to_system() == ESP_OK) now = time(NULL);
     }
     cache_lock();
+    if (!seq_reserve_ensure(&s_core.snap.seq)) {
+        cache_unlock(); /* NVS 預留失敗：不配發未預留 seq，下週期重試 */
+        return ESP_FAIL;
+    }
     now = time(NULL); /* align timestamp with the snapshot instant */
     bool synced = now >= (time_t)SENSOR_SNAPSHOT_VALID_EPOCH_MIN &&
                   now <= (time_t)UINT32_MAX;

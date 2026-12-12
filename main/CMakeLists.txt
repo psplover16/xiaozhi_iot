@@ -5,6 +5,7 @@ idf_component_register(
         "app_storage_sd_sync.c"
         "app_storage_flush.c"
         "app_media_voice.c"
+        "app_audio_busy.c"
         "app_sr_bridge.c"
         "app_sgp41_warn.c"
         "app_status.c"

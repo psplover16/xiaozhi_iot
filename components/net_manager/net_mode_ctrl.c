@@ -43,6 +43,7 @@ void net_mode_ctrl_poll(void)
         (void)net_manager_set_wifi_enabled(s_delayed_wifi_target);
     }
     net_ap_poll(); /* T-05-02 idle timeout / save-exit */
+    net_wifi_retry_poll(); /* failed transition backoff retry */
     if (atomic_exchange(&net_mode_state()->wifi_dirty, false)) {
         net_mode_ctrl_apply_transition();
     }
@@ -54,23 +55,26 @@ void net_mode_ctrl_on_sta_start(void)
     sys_config_t cfg;
     net_mgr_get_config_copy(&cfg);
     if (net_switch_wifi() && cfg.wifi_ssid[0] != '\0' &&
-        net_mode_state()->sta_link != AP_STA_LINK_CONNECTED) {
-        net_mode_state()->sta_link = AP_STA_LINK_CONNECTING;
-        (void)esp_wifi_connect(); /* also in APSTA: STA joins alongside AP */
+        atomic_load(&net_mode_state()->sta_link) != AP_STA_LINK_CONNECTED) {
+        atomic_store(&net_mode_state()->sta_link, AP_STA_LINK_CONNECTING);
+        esp_err_t err = esp_wifi_connect(); /* also in APSTA */
+        if (err != ESP_OK) net_wifi_retry_schedule("sta connect", err);
     }
 }
 
 void net_mode_ctrl_on_sta_disconnected(void)
 {
     net_mgr_set_sta_connected(false, NULL);
-    net_mode_state()->last_ip[0] = '\0';
+    net_mode_last_ip_clear();
     sync_engine_lock_live();
-    if (net_mode_state()->suppress_disconnect > 0) {
-        net_mode_state()->suppress_disconnect--; /* our own restart/off transition */
-        net_mode_state()->sta_link = AP_STA_LINK_DOWN;
-        return;
+    int suppress = atomic_load(&net_mode_state()->suppress_disconnect);
+    if (suppress > 0 &&
+        atomic_compare_exchange_strong(&net_mode_state()->suppress_disconnect,
+                                       &suppress, suppress - 1)) {
+        atomic_store(&net_mode_state()->sta_link, AP_STA_LINK_DOWN);
+        return; /* our own restart/off transition */
     }
-    net_mode_state()->sta_link = AP_STA_LINK_DOWN;
+    atomic_store(&net_mode_state()->sta_link, AP_STA_LINK_DOWN);
     if (!net_switch_wifi()) {
         return;
     }
@@ -80,15 +84,16 @@ void net_mode_ctrl_on_sta_disconnected(void)
         net_mode_ctrl_refresh_state(); /* AP-only first setup, no STA retry */
         return;
     }
-    if (net_mode_state()->sta_retry_cnt < STA_MAX_RETRY_COUNT) {
-        net_mode_state()->sta_retry_cnt++;
-        net_mode_state()->sta_link = AP_STA_LINK_CONNECTING;
+    int retries = atomic_fetch_add(&net_mode_state()->sta_retry_cnt, 1);
+    if (retries < (int)STA_MAX_RETRY_COUNT) {
+        atomic_store(&net_mode_state()->sta_link, AP_STA_LINK_CONNECTING);
         net_mode_ctrl_refresh_state();
-        (void)esp_wifi_connect();
+        esp_err_t err = esp_wifi_connect();
+        if (err != ESP_OK) net_wifi_retry_schedule("sta reconnect", err);
     } else if (!net_mode_is_ap_setup_active()) {
         ESP_LOGW(TAG, "STA disconnected %u times, opening setup AP fallback",
                  STA_MAX_RETRY_COUNT);
-        (void)net_mode_enter_ap_setup();
+        (void)net_ap_enter_fallback(); /* no daily idle timeout */
     } else {
         ESP_LOGW(TAG, "STA unreachable, setup AP stays up for reconfigure");
         net_mode_ctrl_refresh_state();
@@ -97,13 +102,12 @@ void net_mode_ctrl_on_sta_disconnected(void)
 
 void net_mode_ctrl_on_got_ip(const char *ip_str)
 {
-    net_mode_state()->sta_retry_cnt = 0;
-    net_mode_state()->sta_link = AP_STA_LINK_CONNECTED;
-    if (ip_str != NULL) {
-        strncpy(net_mode_state()->last_ip, ip_str, sizeof(net_mode_state()->last_ip) - 1U);
-        net_mode_state()->last_ip[sizeof(net_mode_state()->last_ip) - 1U] = '\0';
-    }
-    net_mgr_set_sta_connected(true, net_mode_state()->last_ip);
+    atomic_store(&net_mode_state()->sta_retry_cnt, 0);
+    atomic_store(&net_mode_state()->sta_link, AP_STA_LINK_CONNECTED);
+    net_wifi_retry_reset();
+    if (ip_str != NULL) net_mode_last_ip_set(ip_str);
+    net_mgr_set_sta_connected(true, ip_str);
+    net_ap_on_sta_connected(); /* close untouched fallback AP */
     net_mode_ctrl_ensure_web_mdns();
     atomic_store(&net_mode_state()->wifi_state, WIFI_CONN_STATE_CONNECTED);
     if (net_mode_is_ap_setup_active()) {
@@ -131,7 +135,7 @@ void net_mode_ctrl_on_config_saved(const sys_config_t *cfg)
     net_mgr_notify_config_saved(cfg);
     net_ap_exit_after_save(); /* T-05-02: save success closes AP at once */
     if (cfg->wifi_ssid[0] != '\0' && cfg->wifi_enabled != 0U) {
-        net_mode_state()->sta_reconfig = true; /* reconnect STA with the new credentials */
+        atomic_store(&net_mode_state()->sta_reconfig, true); /* reconnect STA with the new credentials */
         net_mode_ctrl_mark_dirty();
     }
 }
@@ -176,7 +180,7 @@ void net_mode_ctrl_on_cloud_switch(bool prev, bool enabled)
         sync_engine_lock_live();
     }
     if (prev != enabled && net_switch_wifi() &&
-        net_mode_state()->sta_link == AP_STA_LINK_CONNECTED) {
+        atomic_load(&net_mode_state()->sta_link) == AP_STA_LINK_CONNECTED) {
         if (!net_mode_is_ap_setup_active()) {
             sys_config_t cfg;
             net_mgr_get_config_copy(&cfg);

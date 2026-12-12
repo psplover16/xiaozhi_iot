@@ -4,6 +4,7 @@ idf_component_register(
         "sensor_snapshot.c"
         "sensor_hub_core.c"
         "sgp41_warn.c"
+        "seq_reserve.c"
     INCLUDE_DIRS
         "include"
     REQUIRES
@@ -13,4 +14,5 @@ idf_component_register(
         lwip
     PRIV_REQUIRES
         esp_timer
+        nvs_flash
 )

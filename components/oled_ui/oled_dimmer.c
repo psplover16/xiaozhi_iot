@@ -69,9 +69,21 @@ uint8_t oled_dimmer_contrast(const oled_dimmer_t *d)
 #ifndef OLED_DIMMER_HOST_TEST
 static oled_dimmer_t s_dimmer;
 static bool s_dimmer_ready;
+static bool s_dimmer_enabled = true;
+
+void oled_dimmer_set_enabled(bool enabled)
+{
+    if (enabled == s_dimmer_enabled && s_dimmer_ready) return;
+    s_dimmer_enabled = enabled;
+    oled_dimmer_init(&s_dimmer); /* next sample applies immediately */
+    s_dimmer_ready = true;
+    if (!enabled && oled_ssd1306_is_online())
+        (void)oled_ssd1306_set_contrast(OLED_DIMMER_CONTRAST_INDOOR);
+}
 
 void oled_dimmer_update_lux(uint32_t lux)
 {
+    if (!s_dimmer_enabled) return;
     if (!s_dimmer_ready) {
         oled_dimmer_init(&s_dimmer);
         s_dimmer_ready = true;

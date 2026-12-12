@@ -23,6 +23,9 @@
 #include "audio_preroll_core.h"
 #include "local_recorder_core.h"
 #include "sgp41_warn.h"
+#include "web_access_core.h"
+#include "audio_busy_core.h"
+#include "wifi_retry_core.h"
 
 static int s_fail;
 #define CHECK(cond, ...) do { \
@@ -241,6 +244,7 @@ static void scenario_warn(void)
             last_beep_s = s;
             have_beep = true;
             beeps++;
+            sgp41_warn_beep_done(&w, s * 1000U); /* beep succeeded */
         }
     }
     printf("E sgp41 warn 7d: warn_seconds=%u edges=%u beeps=%u\n",
@@ -249,12 +253,85 @@ static void scenario_warn(void)
     CHECK(beeps >= 7U && beeps <= 7U * 7U, "E: beep count %u", beeps);
 }
 
+/* F: web config access only via running setup AP interface. */
+static void scenario_web_access(void)
+{
+    const uint32_t ap = WEB_AP_GATEWAY_IPV4;
+    const uint32_t phone = 0xC0A80402U;      /* 192.168.4.2 via AP */
+    const uint32_t lan_ip = 0xC0A80164U;     /* STA 192.168.1.100 */
+    const uint32_t lan_peer = 0xC0A80165U;
+    const uint32_t lan_same_subnet = 0xC0A80464U; /* LAN also 192.168.4.x */
+    CHECK(web_access_config_allowed(true, ap, phone), "F: AP client allowed");
+    CHECK(!web_access_config_allowed(false, ap, phone), "F: AP off denied");
+    CHECK(!web_access_config_allowed(true, lan_ip, lan_peer),
+          "F: LAN denied while AP up");
+    CHECK(!web_access_config_allowed(true, lan_same_subnet, phone),
+          "F: LAN 192.168.4.x cannot spoof AP origin");
+    CHECK(!web_access_config_allowed(true, ap, lan_peer),
+          "F: non-AP-subnet peer denied");
+    CHECK(!web_access_config_allowed(true, ap, ap), "F: gateway peer denied");
+    CHECK(!web_access_config_allowed(true, 0, 0), "F: unknown addr denied");
+    printf("F web access: AP-only config, LAN read-only\n");
+}
+
+/* G: single audio-busy state machine. */
+static void scenario_audio_busy(void)
+{
+    audio_busy_t b;
+    audio_busy_init(&b);
+    uint32_t music = audio_busy_claim(&b, AUDIO_BUSY_MUSIC, true);
+    CHECK(music != 0 && audio_busy_is_music(&b), "G: music claim");
+    CHECK(audio_busy_claim(&b, AUDIO_BUSY_BEEP, false) == 0,
+          "G: beep never preempts music");
+    CHECK(!audio_busy_reconcile(&b, true), "G: playing keeps music");
+    CHECK(audio_busy_reconcile(&b, false) && !audio_busy_is_busy(&b),
+          "G: end-of-track clears music");
+    uint32_t tts1 = audio_busy_claim(&b, AUDIO_BUSY_TTS, true);
+    uint32_t tts2 = audio_busy_claim(&b, AUDIO_BUSY_TTS, true);
+    CHECK(tts2 != 0 && tts2 != tts1, "G: new TTS preempts");
+    CHECK(!audio_busy_finish(&b, tts1) && audio_busy_is_busy(&b),
+          "G: stale finish does not clear current TTS");
+    CHECK(audio_busy_claim(&b, AUDIO_BUSY_BEEP, true) == 0,
+          "G: beep cannot interrupt TTS even with preempt flag");
+    CHECK(audio_busy_finish(&b, tts2) && !audio_busy_is_busy(&b),
+          "G: current finish clears");
+    uint32_t beep = audio_busy_claim(&b, AUDIO_BUSY_BEEP, false);
+    CHECK(beep != 0 && b.kind == AUDIO_BUSY_BEEP, "G: beep from idle");
+    audio_busy_stop(&b);
+    CHECK(!audio_busy_is_busy(&b) && !audio_busy_finish(&b, beep),
+          "G: stop invalidates in-flight finish");
+    printf("G audio busy: single owner, gen-checked, beep defers\n");
+}
+
+/* H: wifi transition retry backoff budget. */
+static void scenario_wifi_retry(void)
+{
+    wifi_retry_t r = {0};
+    const int64_t expect[8] = {1000,2000,4000,8000,16000,30000,30000,30000};
+    int64_t now = 100000;
+    for (int i = 0; i < 8; i++) {
+        int64_t d = wifi_retry_schedule(&r, now);
+        CHECK(d == expect[i], "H: delay %d got %lld", i, (long long)d);
+        CHECK(!wifi_retry_due(&r, now + d - 1), "H: not due early %d", i);
+        CHECK(wifi_retry_due(&r, now + d), "H: due %d", i);
+        now += d;
+    }
+    CHECK(wifi_retry_schedule(&r, now) == 0 && !r.active,
+          "H: budget exhausted stops");
+    wifi_retry_reset(&r);
+    CHECK(wifi_retry_schedule(&r, now) == 1000, "H: reset restores budget");
+    printf("H wifi retry: 1s..30s backoff, 8 attempts, reset\n");
+}
+
 int main(void)
 {
     scenario_archive();
     scenario_drain();
     scenario_rings();
     scenario_warn();
+    scenario_web_access();
+    scenario_audio_busy();
+    scenario_wifi_retry();
     if (s_fail) {
         printf("STRESS FAIL (%d checks)\n", s_fail);
         return 1;

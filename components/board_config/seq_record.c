@@ -173,13 +173,10 @@ void seq_state_observe_record(seq_state_t *st, const sensor_record_t *rec)
     if (st == NULL || !sensor_record_crc32_valid(rec)) return;
     uint32_t e = sensor_record_get_epoch(rec);
     if (!st->initialized) { set_next_after(st, e, rec->seq_id); return; }
-    /* next 指向待配發值；僅當紀錄 >= next 對應的上一筆時推進 */
-    uint32_t cur_epoch = st->seq_epoch;
-    uint16_t cur_seq = st->next_seq;
-    /* 將 next 換算為「已用最大值」比較：next=0 表示上一筆為 (epoch-1,65535) */
-    uint32_t used_epoch = (cur_seq == 0U && cur_epoch > 0U) ? cur_epoch - 1U : cur_epoch;
-    uint16_t used_seq = (cur_seq == 0U) ? 0xFFFFU : (uint16_t)(cur_seq - 1U);
-    if (seq_compare(e, rec->seq_id, used_epoch, used_seq) > 0) {
+    /* 紀錄 >= 待配發 next 時推進到其後（舊版換算 used=next-1 在
+     * epoch=0,next=0 時誤判 used=65535，掃描紀錄永遠推不動 next，
+     * 重開機重用 seq）。 */
+    if (seq_compare(e, rec->seq_id, st->seq_epoch, st->next_seq) >= 0) {
         set_next_after(st, e, rec->seq_id);
     }
 }

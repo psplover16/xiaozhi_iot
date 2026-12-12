@@ -4,7 +4,6 @@
 #include "board_bsp.h"
 #include "sd_media.h"
 #include "audio_barge_core.h"
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,50 +14,45 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "driver/i2s_std.h"
-
 #ifndef BOARD_PIN_I2S_SPK_BCLK
 #define BOARD_PIN_I2S_SPK_BCLK  15
 #define BOARD_PIN_I2S_SPK_LRC   16
 #define BOARD_PIN_I2S_SPK_DOUT  7
 #endif
-
 #define AUDIO_PATH_MAX_LEN      128U
 #define TX_DMA_DESC_NUM         8
-#define TX_DMA_FRAME_NUM        160U  /* 8 * 160 = 1280 frames (80 ms @ 16kHz) */
-
+#define TX_DMA_FRAME_NUM        160U  /* 8*160=1280 frames (80ms@16kHz) */
 typedef struct {
-    TaskHandle_t        tx_task;
-    SemaphoreHandle_t   tx_mutex;
-    SemaphoreHandle_t   tx_done_sem;
-    char                pending_path[AUDIO_PATH_MAX_LEN];
-    uint8_t            *pending_tts_buf; /* G-07 PSRAM TTS，NULL=檔案播放 */
-    size_t              pending_tts_len;
-    int                 pending_tts_fmt;
-    volatile bool       tx_has_pending;
-    volatile bool       tx_busy;
-    volatile bool       tts_abort;
-    volatile esp_err_t  last_play_err;
-
-    uint32_t            tx_sample_rate;
-    bool                initialized;
+    TaskHandle_t tx_task;
+    SemaphoreHandle_t tx_mutex, tx_done_sem;
+    char pending_path[AUDIO_PATH_MAX_LEN];
+    uint8_t *pending_tts_buf; /* G-07 PSRAM TTS，NULL=檔案播放 */
+    size_t pending_tts_len;
+    int pending_tts_fmt;
+    uint32_t pending_tts_gen, tx_sample_rate;
+    volatile bool tx_has_pending, tx_busy, tts_abort;
+    volatile esp_err_t last_play_err;
+    bool initialized;
 } audio_tx_ctx_t;
-
 static audio_tx_ctx_t s_tx = { .tx_sample_rate = 16000U };
 static _Atomic bool s_barge_in_flag = false;
 static const char *TAG = "audio_tx_ctrl";
-
 bool audio_tx_ctrl_tts_aborted(void) { return s_tx.tts_abort; }
 void audio_tx_ctrl_clear_tts_abort(void) { s_tx.tts_abort = false; }
 bool audio_engine_is_barge_in(void) { return atomic_load(&s_barge_in_flag); }
 
 bool audio_tx_ctrl_is_busy(void) { return s_tx.tx_busy; }
+bool audio_engine_is_playing(void)
+{ return s_tx.tx_busy || s_tx.tx_has_pending || sd_media_is_playing(); }
 
 /* 持 tx_mutex 呼叫：取出被取代的未播 TTS（呼叫端釋放+發 REPLACED） */
-static uint8_t *take_replaced_tts_locked(void)
+static uint8_t *take_replaced_tts_locked(uint32_t *out_gen)
 {
     uint8_t *old = s_tx.tx_has_pending ? s_tx.pending_tts_buf : NULL;
+    *out_gen = old ? s_tx.pending_tts_gen : 0U;
     s_tx.pending_tts_buf = NULL;
     s_tx.pending_tts_len = 0U;
+    s_tx.pending_tts_gen = 0U;
     return old;
 }
 
@@ -66,17 +60,18 @@ void audio_engine_trigger_barge_in(void)
 {
     int64_t t0_us = esp_timer_get_time();
     uint8_t *replaced = NULL;
+    uint32_t replaced_gen = 0;
     atomic_store(&s_barge_in_flag, true);
     s_tx.tts_abort = true;
     if (s_tx.tx_mutex != NULL &&
         xSemaphoreTake(s_tx.tx_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
         s_tx.tx_has_pending = false;
-        replaced = take_replaced_tts_locked();
+        replaced = take_replaced_tts_locked(&replaced_gen);
         xSemaphoreGive(s_tx.tx_mutex);
     }
     if (replaced != NULL) {
         free(replaced);
-        audio_tts_mem_notify_finished(AUDIO_TTS_FINISHED_ABORTED);
+        audio_tts_mem_notify_finished(AUDIO_TTS_FINISHED_ABORTED, replaced_gen);
     }
     sd_media_stop_audio();          /* 播放迴圈下一 chunk 前退出 */
     (void)audio_i2s_tx_disable_flush(); /* 立停 DMA，auto_clear 清 FIFO 殘留 */
@@ -105,8 +100,10 @@ static void task_audio_tx(void *arg)
             uint8_t *tts_buf = s_tx.pending_tts_buf;
             size_t tts_len = s_tx.pending_tts_len;
             int tts_fmt = s_tx.pending_tts_fmt;
+            uint32_t tts_gen = s_tx.pending_tts_gen;
             s_tx.pending_tts_buf = NULL;
             s_tx.pending_tts_len = 0U;
+            s_tx.pending_tts_gen = 0U;
             s_tx.tx_has_pending = false;
             s_tx.tx_busy = true;
             xSemaphoreGive(s_tx.tx_mutex);
@@ -127,7 +124,8 @@ static void task_audio_tx(void *arg)
                 audio_tts_mem_notify_finished(
                     err == ESP_OK ? AUDIO_TTS_FINISHED_COMPLETED
                     : err == ESP_ERR_INVALID_STATE ? AUDIO_TTS_FINISHED_ABORTED
-                                                   : AUDIO_TTS_FINISHED_ERROR);
+                                                   : AUDIO_TTS_FINISHED_ERROR,
+                    tts_gen);
             }
             aec_ref_flush();
             xSemaphoreGive(s_tx.tx_done_sem);
@@ -234,7 +232,8 @@ esp_err_t audio_engine_play_file(const char *filepath)
         (void)audio_engine_stop_playback();
     }
     xSemaphoreTake(s_tx.tx_mutex, portMAX_DELAY);
-    uint8_t *replaced = take_replaced_tts_locked();
+    uint32_t replaced_gen = 0;
+    uint8_t *replaced = take_replaced_tts_locked(&replaced_gen);
     strncpy(s_tx.pending_path, filepath, sizeof(s_tx.pending_path) - 1U);
     s_tx.pending_path[sizeof(s_tx.pending_path) - 1U] = '\0';
     s_tx.tx_has_pending = true;
@@ -242,13 +241,14 @@ esp_err_t audio_engine_play_file(const char *filepath)
     xSemaphoreGive(s_tx.tx_mutex);
     if (replaced != NULL) {
         free(replaced);
-        audio_tts_mem_notify_finished(AUDIO_TTS_FINISHED_REPLACED);
+        audio_tts_mem_notify_finished(AUDIO_TTS_FINISHED_REPLACED, replaced_gen);
     }
     xTaskNotifyGive(s_tx.tx_task);
     return ESP_OK;
 }
 
-esp_err_t audio_tx_ctrl_queue_tts_mem(uint8_t *buf, size_t len, int fmt)
+esp_err_t audio_tx_ctrl_queue_tts_mem(uint8_t *buf, size_t len, int fmt,
+                                      uint32_t gen)
 {
     if (!s_tx.initialized || buf == NULL || len == 0U)
         return ESP_ERR_INVALID_ARG;
@@ -256,16 +256,18 @@ esp_err_t audio_tx_ctrl_queue_tts_mem(uint8_t *buf, size_t len, int fmt)
     atomic_store(&s_barge_in_flag, false);
     s_tx.tts_abort = false;
     xSemaphoreTake(s_tx.tx_mutex, portMAX_DELAY);
-    uint8_t *replaced = take_replaced_tts_locked();
+    uint32_t replaced_gen = 0;
+    uint8_t *replaced = take_replaced_tts_locked(&replaced_gen);
     s_tx.pending_tts_buf = buf;
     s_tx.pending_tts_len = len;
     s_tx.pending_tts_fmt = fmt;
+    s_tx.pending_tts_gen = gen;
     s_tx.tx_has_pending = true;
     (void)xSemaphoreTake(s_tx.tx_done_sem, 0);
     xSemaphoreGive(s_tx.tx_mutex);
     if (replaced != NULL) {
         free(replaced);
-        audio_tts_mem_notify_finished(AUDIO_TTS_FINISHED_REPLACED);
+        audio_tts_mem_notify_finished(AUDIO_TTS_FINISHED_REPLACED, replaced_gen);
     }
     xTaskNotifyGive(s_tx.tx_task);
     return ESP_OK;

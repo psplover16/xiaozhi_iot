@@ -17,12 +17,13 @@ typedef esp_err_t (*eeprom_io_read_fn)(uint16_t mem_addr, uint8_t *data, size_t 
 /* 轉存 callback（G-04 交易）：records 為未同步紀錄（舊到新）。
  * *out_flushed 回報已 SD 落盤+read-back 驗證成功的前綴筆數（可為部分
  * 成功）：模組據此推進 last_flushed watermark 只回收該前綴，其餘保留
- * 未同步待重試；全部成功才回 ESP_OK。callback 期間持有模組 mutex，
- * 禁止回呼 eeprom_bb_* API。 */
+ * 未同步待重試；全部成功才回 ESP_OK。callback 解鎖派發，可回呼
+ * eeprom_bb_* 查詢 API；但不得重入 try_flush/push（轉存進行中
+ * try_flush 回 ESP_ERR_INVALID_STATE）。 */
 typedef esp_err_t (*eeprom_overflow_flush_cb)(const sensor_record_t *records,
                                               size_t count,
                                               size_t *out_flushed);
-/* 警告 callback：達 warn_pct、寫滿、舊佈局待遷移時呼叫（同上禁回呼）。 */
+/* 警告 callback：達 warn_pct、寫滿、舊佈局待遷移時解鎖派發，可回呼查詢 API。 */
 typedef void (*eeprom_warn_cb)(uint16_t unsynced, bool full, bool legacy_pending);
 /* watermark 儲存注入（測試用；未注入時用 NVS "seq_wm"）。load 回
  * ESP_ERR_NOT_FOUND 表示遺失，模組保守視為全部未同步。 */

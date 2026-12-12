@@ -15,6 +15,7 @@
 #include "oled_ui.h"
 #include "audio_engine.h"
 #include "voice_chat.h"
+#include "audio_busy_core.h"
 #include "local_recorder.h"
 #include "net_manager.h"
 static const char *TAG = "app_voice";
@@ -22,9 +23,7 @@ static const char *TAG = "app_voice";
 #define SD_DEFAULT_MUSIC_MP3    "/sdcard/music/daoxiang.mp3"
 #define SD_DEFAULT_MUSIC_WAV    "/sdcard/music/daoxiang.wav"
 #define AUDIO_RX_SAMPLE_RATE_HZ 16000U
-static atomic_bool   s_is_muted         = false;
-static atomic_bool   s_is_music_playing = false;
-static atomic_bool   s_is_speaking      = false;
+static atomic_bool   s_is_muted = false;
 static portMUX_TYPE  s_err_spinlock     = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t      s_err_seq          = 0U;
 static char          s_last_err[64]     = {0};
@@ -40,11 +39,6 @@ static void record_async_error(const char *msg)
     taskEXIT_CRITICAL(&s_err_spinlock);
     ESP_LOGW(TAG, "非同步控制錯誤 (#%lu): %s", (unsigned long)s_err_seq, msg);
 }
-bool app_voice_is_audio_busy(void *ctx)
-{
-    (void)ctx;
-    return atomic_load(&s_is_music_playing) || atomic_load(&s_is_speaking);
-}
 /* Audio/err slice of the status snapshot; sensor/live slice is filled
  * by app_status.c (T-05-05 split, this file was near the 300-line cap). */
 void app_voice_fill_audio_status(sys_status_snapshot_t *out_status)
@@ -52,7 +46,8 @@ void app_voice_fill_audio_status(sys_status_snapshot_t *out_status)
     if (out_status == NULL) return;
     out_status->volume_pct       = audio_engine_adjust_volume(0);
     out_status->is_muted         = atomic_load(&s_is_muted);
-    out_status->is_music_playing = atomic_load(&s_is_music_playing);
+    out_status->is_music_playing =
+        app_busy_kind_reconciled() == AUDIO_BUSY_MUSIC;
     out_status->is_audio_busy    = app_voice_is_audio_busy(NULL);
     taskENTER_CRITICAL(&s_err_spinlock);
     out_status->err_seq = s_err_seq;
@@ -74,7 +69,7 @@ esp_err_t app_voice_exec_ctrl_cmd(ctrl_cmd_id_t cmd, void *ctx)
             mapped = VOICE_CMD_MUTE;
             break;
         case CTRL_CMD_MUSIC_TOGGLE:
-            mapped = atomic_load(&s_is_music_playing)
+            mapped = app_busy_kind_reconciled() == AUDIO_BUSY_MUSIC
                          ? VOICE_CMD_STOP_MUSIC
                          : VOICE_CMD_PLAY_MUSIC;
             break;
@@ -105,31 +100,18 @@ void app_voice_on_audio_event(audio_event_t event, size_t pcm_bytes)
 }
 /* G-07：TTS 直接 PSRAM 播放，不寫 SD cache、無 SD 可播。
  * finished 事件清除 speaking 並供 T-03-05 listening window 串接。 */
-void app_voice_on_tts_finished(audio_tts_finish_t result)
-{
-    atomic_store(&s_is_speaking, false);
-    oled_ui_set_voice_icon(XIAOZHI_ICON_IDLE); /* T-04-05 */
-    ESP_LOGI(TAG, "TTS finished (%d)", (int)result);
-    /* T-03-05：僅正常播畢開 5 秒窗；打斷/取代/錯誤不開窗並取消舊窗 */
-    if (result == AUDIO_TTS_FINISHED_COMPLETED) {
-        voice_chat_on_tts_finished();
-    } else {
-        voice_chat_cancel();
-    }
-}
-
 esp_err_t app_voice_on_tts_ready(const uint8_t *audio_data, size_t audio_len,
                                  const char *content_type, void *ctx)
 {
     (void)ctx;
     voice_chat_cancel(); /* 新 TTS 到達，舊 listening window 作廢 */
-    atomic_store(&s_is_music_playing, false);
-    atomic_store(&s_is_speaking, true);
+    uint32_t gen = app_busy_claim(AUDIO_BUSY_TTS, true); /* preempts music/beep */
     oled_ui_set_voice_icon(XIAOZHI_ICON_SPEAKING); /* T-04-05 */
-    esp_err_t err = audio_engine_play_tts_mem(audio_data, audio_len,
-                                              content_type);
+    esp_err_t err = audio_engine_play_tts_mem_tagged(audio_data, audio_len,
+                                                     content_type, gen);
     if (err != ESP_OK) {
-        atomic_store(&s_is_speaking, false);
+        (void)app_busy_finish(gen);
+        oled_ui_set_voice_icon(XIAOZHI_ICON_IDLE);
         record_async_error("雲端語音播放失敗（格式/大小不符）");
     }
     return err;
@@ -141,17 +123,16 @@ esp_err_t app_voice_on_play_file(const char *filepath, void *ctx)
     if (filepath == NULL || filepath[0] == '\0') {
         return ESP_ERR_INVALID_ARG;
     }
-    atomic_store(&s_is_music_playing, false);
-    atomic_store(&s_is_speaking, true);
+    uint32_t gen = app_busy_claim(AUDIO_BUSY_FILE, true);
     esp_err_t err = audio_engine_play_file(filepath);
-    atomic_store(&s_is_speaking, false);
+    if (err != ESP_OK) (void)app_busy_finish(gen);
+    /* async: busy clears by reconcile at natural end-of-file */
     return err;
 }
 
 static void play_default_local_music(void)
 {
     if (!sd_media_is_mounted()) {
-        atomic_store(&s_is_music_playing, false);
         record_async_error("SD 卡未掛載，無法播放音樂");
         return;
     }
@@ -163,20 +144,17 @@ static void play_default_local_music(void)
     } else if (stat(SD_DEFAULT_MUSIC_WAV, &st) == 0) {
         music_path = SD_DEFAULT_MUSIC_WAV;
     } else {
-        atomic_store(&s_is_music_playing, false);
         record_async_error("SD 卡找不到預設音樂檔");
         return;
     }
-
     if (app_voice_is_audio_busy(NULL)) {
         (void)audio_engine_stop_playback();
     }
-    if (audio_engine_play_file(music_path) == ESP_OK) {
-        atomic_store(&s_is_music_playing, true);
-    } else {
-        atomic_store(&s_is_music_playing, false);
+    uint32_t gen = app_busy_claim(AUDIO_BUSY_MUSIC, true);
+    if (audio_engine_play_file(music_path) != ESP_OK) {
+        (void)app_busy_finish(gen);
         record_async_error("音樂解碼器啟動失敗");
-    }
+    } /* else busy until reconcile sees end-of-track */
 }
 
 void app_voice_on_command(voice_cmd_id_t cmd)
@@ -196,18 +174,17 @@ void app_voice_on_command(voice_cmd_id_t cmd)
             break;
 
         case VOICE_CMD_REPORT_ENV: {
-            if (atomic_load(&s_is_music_playing)) {
+            if (app_busy_kind_reconciled() == AUDIO_BUSY_MUSIC) {
                 (void)audio_engine_stop_playback();
-                atomic_store(&s_is_music_playing, false);
             }
             env_stats_t stats = {0};
             if (!app_storage_get_latest_snapshot(NULL, &stats)) {
                 record_async_error("尚無有效環境統計快照");
                 break;
             }
-            atomic_store(&s_is_speaking, true);
+            uint32_t gen = app_busy_claim(AUDIO_BUSY_LOCAL_SPEECH, true);
             esp_err_t err = audio_engine_speak_env_stats(&stats);
-            atomic_store(&s_is_speaking, false);
+            (void)app_busy_finish(gen);
             if (err != ESP_OK) {
                 record_async_error("環境語音播報失敗（請檢查 SD 卡）");
             }
@@ -220,17 +197,16 @@ void app_voice_on_command(voice_cmd_id_t cmd)
 
         case VOICE_CMD_STOP_MUSIC:
             (void)audio_engine_stop_playback();
-            atomic_store(&s_is_music_playing, false);
-            atomic_store(&s_is_speaking, false);
+            app_busy_stop();
             break;
 
         case VOICE_CMD_WAKEUP:
             audio_engine_trigger_barge_in(); /* 先 <50ms 打斷播音再播提示音 */
+            app_busy_stop(); /* barge-in invalidates the interrupted owner */
             if (sd_media_is_mounted()) {
-                atomic_store(&s_is_music_playing, false);
-                atomic_store(&s_is_speaking, true);
-                (void)audio_engine_play_file(SD_WAKE_WAV_PATH);
-                atomic_store(&s_is_speaking, false);
+                uint32_t gen = app_busy_claim(AUDIO_BUSY_FILE, true);
+                if (audio_engine_play_file(SD_WAKE_WAV_PATH) != ESP_OK)
+                    (void)app_busy_finish(gen);
             }
             break;
 
@@ -238,9 +214,9 @@ void app_voice_on_command(voice_cmd_id_t cmd)
             time_t now = time(NULL);
             struct tm tm_info;
             localtime_r(&now, &tm_info);
-            atomic_store(&s_is_speaking, true);
+            uint32_t gen = app_busy_claim(AUDIO_BUSY_LOCAL_SPEECH, true);
             (void)sr_dispatcher_speak_time((uint8_t)tm_info.tm_hour, (uint8_t)tm_info.tm_min);
-            atomic_store(&s_is_speaking, false);
+            (void)app_busy_finish(gen);
             break;
         }
 
